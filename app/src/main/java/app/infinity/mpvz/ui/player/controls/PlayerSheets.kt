@@ -458,6 +458,8 @@ fun PlayerSheets(
     Sheets.AspectRatios -> {
       val playerPreferences = koinInject<app.infinity.mpvz.preferences.PlayerPreferences>()
       val customRatiosSet by playerPreferences.customAspectRatios.collectAsState()
+      val dynamicCrop by playerPreferences.dynamicCrop.collectAsState()
+      val nativeActive = viewModel.isNativeEngineActive()
       val autoCropEnabled by playerPreferences.autoCropBlackBars.collectAsState()
       val currentRatio by viewModel.currentAspectRatio.composeCollectAsState()
       val autoCropState by viewModel.autoCropState.composeCollectAsState()
@@ -478,6 +480,10 @@ fun PlayerSheets(
       AspectRatioSheet(
         currentRatio = currentRatio,
         customRatios = customRatios,
+        dynamicCrop = dynamicCrop,
+        dynamicAllowed = nativeActive || MpvConfigControlledFeatures.DYNAMIC_CROP.none(configOwnedOptions::contains),
+        onDynamicCropChanged = viewModel::setDynamicCrop,
+        nativeActive = nativeActive,
         autoCropEnabled = autoCropEnabled,
         autoCropState = autoCropState,
         autoCropControlEnabled = MpvConfigControlledFeatures.AUTO_CROP.none(configOwnedOptions::contains),

@@ -713,7 +713,9 @@ class PlayerViewModel(
   private var nativeExternalSubtitleToggleListener: ((Int) -> Unit)? = null
   private var nativeAudioToggleListener: ((Int) -> Unit)? = null
   fun setNativeEngineActive(active: Boolean) {
+    if (active) _mpvDynamicCrop.value = false
     activePlaybackEngine.value = if (active) PlaybackEngineMode.NATIVE else PlaybackEngineMode.MPV
+    if (!active && playerPreferences.dynamicCrop.get()) syncDynamicCrop()
     // Carry over chapters already read by mpv (e.g. engine switched mid-file) so local skip
     // markers keep working on Native until Media3 publishes its own chapter list.
     if (active && nativeChapters.value.isEmpty()) {
@@ -2239,6 +2241,13 @@ class PlayerViewModel(
 
   // Video aspect ratio (persisted in player preferences)
   private val _videoAspect = MutableStateFlow(VideoAspect.Fit)
+
+  // Keep the renderer in Fit. The Activity applies one uniform view scale, so
+  // a missing sample or a replacement of the user's shader chain cannot stretch video.
+  private val _mpvDynamicCrop = MutableStateFlow(false)
+  internal val mpvDynamicCrop = _mpvDynamicCrop.asStateFlow()
+  private var savedManualAspect: Pair<String, Float>? = null
+
   val videoAspect: StateFlow<VideoAspect> = _videoAspect.asStateFlow()
 
   // Current aspect ratio value (for custom ratios and tracking)
@@ -2684,6 +2693,7 @@ class PlayerViewModel(
         .distinctUntilChanged()
         .collect { (_, generation, coreReady) ->
           if (!coreReady || generation == null) return@collect
+          if (playerPreferences.dynamicCrop.get()) syncDynamicCrop()
           refreshStretchAspectAfterCropChange()
           restartAmbientIfActive()
         }
@@ -3055,6 +3065,8 @@ class PlayerViewModel(
 
   fun onVideoLoadStarted() {
     showControls()
+    _mpvDynamicCrop.value = false
+    savedManualAspect = null
     introLookupJob?.cancel()
     autoCropJob?.cancel()
     autoCropJob = null
@@ -3105,6 +3117,7 @@ class PlayerViewModel(
     syncplayManager.updateFileInfo(currentSyncplayFileInfo())
     applyEqualizerMpvFilters()
     loadLyricsForCurrentTrack()
+    syncDynamicCrop()
     scheduleAutoCropAnalysis()
     // Shared by both engines (including direct Native loads that skip setMediaTitle).
     lookupExtraSkipSegments()
@@ -3112,6 +3125,7 @@ class PlayerViewModel(
 
   fun onVideoLoadFailed() {
     showControls()
+    _mpvDynamicCrop.value = false
     _videoOpenAnimationState.update { current ->
       if (current.isWaitingForVideo) current.copy(isWaitingForVideo = false) else current
     }
@@ -6656,6 +6670,7 @@ class PlayerViewModel(
     showUpdate: Boolean = true,
     persistGlobal: Boolean = true,
   ) {
+    if (showUpdate) stopDynamicCropForManualAspect()
     val attachedHost = hostOrNull
     if (attachedHost?.isNativeEngineActive() == true) {
       attachedHost.nativeSetVideoAspect(aspect)
@@ -6737,6 +6752,7 @@ class PlayerViewModel(
     showUpdate: Boolean = true,
     persistGlobal: Boolean = true,
   ) {
+    if (showUpdate) stopDynamicCropForManualAspect()
     val host = hostOrNull
     if (host?.isNativeEngineActive() == true) {
       host.nativeSetCustomAspectRatio(ratio)
@@ -6764,6 +6780,10 @@ class PlayerViewModel(
   }
 
   fun restoreSavedVideoAspect(showUpdate: Boolean = false) {
+    if (!showUpdate && dynamicCropApplies()) {
+      changeVideoAspect(VideoAspect.Fit, showUpdate = false, persistGlobal = false)
+      return
+    }
     if (playerPreferences.rememberVideoAspectPerVideo.get()) {
       // Per-video mode must never fall back to the global aspect value. A missed lifecycle
       // callback must not reapply the previous video's Crop/Stretch setting.
@@ -6784,6 +6804,13 @@ class PlayerViewModel(
     customAspectRatio: Float,
     showUpdate: Boolean = false,
   ) {
+    if (!showUpdate && dynamicCropApplies()) {
+      if (playerPreferences.rememberVideoAspectPerVideo.get()) {
+        savedManualAspect = aspectName to customAspectRatio
+      }
+      changeVideoAspect(VideoAspect.Fit, showUpdate = false, persistGlobal = false)
+      return
+    }
     if (customAspectRatio > 0f) {
       setCustomAspectRatio(customAspectRatio.toDouble(), showUpdate, persistGlobal = false)
       return
@@ -6792,7 +6819,71 @@ class PlayerViewModel(
     changeVideoAspect(aspect, showUpdate, persistGlobal = false)
   }
 
+  internal fun dynamicCropApplies(): Boolean =
+    playerPreferences.dynamicCrop.get() && (isNativeEngineActive() ||
+      !MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.DYNAMIC_CROP))
+
+  internal fun aspectForPersistence(): Pair<String, Float> =
+    savedManualAspect?.takeIf { dynamicCropApplies() && playerPreferences.rememberVideoAspectPerVideo.get() }
+      ?: (_videoAspect.value.name to _currentAspectRatio.value.toFloat())
+
+  private fun syncDynamicCrop() {
+    val enabled = dynamicCropApplies()
+    if (isNativeEngineActive()) {
+      _mpvDynamicCrop.value = false
+      hostOrNull?.nativeSetDynamicCrop(enabled)
+      return
+    }
+    if (!enabled || PlaybackSession.state.value.phase !in setOf(PlaybackPhase.READY, PlaybackPhase.BACKGROUND)) {
+      _mpvDynamicCrop.value = false
+      return
+    }
+    if (PlaybackSession.getPropertyBoolean("keepaspect") != true) {
+      PlaybackSession.setPropertyBoolean("keepaspect", true)
+    }
+    setMpvAspectPanscanIfChanged(0.0)
+    setMpvAspectOverrideIfChanged(null)
+    _videoAspect.value = VideoAspect.Fit
+    _currentAspectRatio.value = -1.0
+    _mpvDynamicCrop.value = true
+  }
+
+  // The new manual setting replaces the saved one. Restoring Stretch first
+  // would expose a distorted frame and notify the activity twice.
+  private fun stopDynamicCropForManualAspect() {
+    if (!playerPreferences.dynamicCrop.get()) return
+    savedManualAspect = null
+    playerPreferences.dynamicCrop.set(false)
+    syncDynamicCrop()
+  }
+
+  fun setDynamicCrop(enabled: Boolean) {
+    if (enabled == playerPreferences.dynamicCrop.get()) return
+    if (enabled) {
+      if (!isNativeEngineActive() && MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.DYNAMIC_CROP)) return
+      if (playerPreferences.autoCropBlackBars.get()) setAutoCropBlackBars(false)
+      if (playerPreferences.rememberVideoAspectPerVideo.get()) {
+        savedManualAspect = _videoAspect.value.name to _currentAspectRatio.value.toFloat()
+      }
+      resetVideoZoom()
+      changeVideoAspect(VideoAspect.Fit, showUpdate = false, persistGlobal = false)
+    }
+    playerPreferences.dynamicCrop.set(enabled)
+    syncDynamicCrop()
+    if (!enabled) {
+      val saved = savedManualAspect
+      savedManualAspect = null
+      if (saved != null && playerPreferences.rememberVideoAspectPerVideo.get()) {
+        restoreVideoAspect(saved.first, saved.second)
+      } else {
+        restoreSavedVideoAspect()
+      }
+    }
+    hostOrNull?.onVideoAspectChanged()
+  }
+
   fun setAutoCropBlackBars(enabled: Boolean) {
+    if (enabled && playerPreferences.dynamicCrop.get()) setDynamicCrop(false)
     playerPreferences.autoCropBlackBars.set(enabled)
     autoCropJob?.cancel()
     autoCropJob = null
@@ -6813,7 +6904,7 @@ class PlayerViewModel(
   }
 
   private fun scheduleAutoCropAnalysis(force: Boolean = false) {
-    if (!playerPreferences.autoCropBlackBars.get()) return
+    if (isNativeEngineActive() || playerPreferences.dynamicCrop.get() || !playerPreferences.autoCropBlackBars.get()) return
     if (MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.AUTO_CROP)) {
       _autoCropState.value = AutoCropState.UNSUPPORTED
       return
@@ -7048,6 +7139,7 @@ class PlayerViewModel(
   }
 
   private fun refreshStretchAspectAfterCropChange() {
+    if (dynamicCropApplies()) return
     if (playerPreferences.rememberVideoAspectPerVideo.get()) return
     if (playerPreferences.lastCustomAspectRatio.get() > 0f) return
     if (playerPreferences.lastVideoAspect.get() != VideoAspect.Stretch) return
@@ -8895,6 +8987,7 @@ class PlayerViewModel(
     // Cancel manually retained jobs before releasing native/player resources. ViewModel's
     // automatic scope cancellation happens after onCleared(), and a dispatcher worker that is
     // still unwinding can otherwise retain this ViewModel (observed in LeakCanary).
+    _mpvDynamicCrop.value = false
     hostReference.clear()
     if (!hostedInBrowser) {
       realtimeSubtitleService.stop()

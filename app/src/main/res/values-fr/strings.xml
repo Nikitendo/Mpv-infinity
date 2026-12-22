@@ -2537,4 +2537,8 @@ Veuillez redémarrer l’application pour appliquer toutes les modifications.</s
 <string name="home_empty_audiobook_message">Choisissez un dossier de livre audio pour voir ses dossiers et fichiers ici</string>
 <string name="home_empty_audio_message">Ajoutez des fichiers audio à votre appareil pour les voir ici</string>
 <string name="home_empty_video_message">Ajoutez des fichiers vidéo à votre appareil pour les voir ici</string>
+  <string name="dynamic_crop">Recadrage dynamique</string>
+  <string name="dynamic_crop_info">Utilisez le mode paysage. Le zoom reste stable dans les scènes sombres et peut changer avec un léger retard après une coupe. Si les images sont inaccessibles, la vidéo est affichée en entier.</string>
+  <string name="dynamic_crop_config">Le zoom ou les proportions sont définis dans mpv.conf.</string>
+  <string name="static_crop_mpv_only">Le recadrage fixe est réservé à MPV. Utilisez le recadrage dynamique avec Native.</string>
 </resources>

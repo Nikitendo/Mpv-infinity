@@ -1,0 +1,199 @@
+package app.infinity.mpvz.ui.player
+
+import kotlin.math.abs
+import kotlin.math.min
+import kotlin.math.roundToInt
+
+/** Width of the picture within an mpv Fit surface, using its display aspect including SAR. */
+internal fun fittedVideoWidth(width: Int, height: Int, displayAspect: Double): Int {
+  if (width <= 0 || height <= 0 || displayAspect <= 0.0 || !displayAspect.isFinite()) return 0
+  return (height * displayAspect).roundToInt().coerceIn(1, width)
+}
+
+/**
+ * Worker-side measurement of a small copy of the decoder surface. Null means "unknown",
+ * whereas inset = 0 requires positive evidence at BOTH outside edges of the picture.
+ * Only these measurements cross to the UI thread; never retain the video pixels.
+ */
+internal class LetterboxDetector {
+  companion object {
+    const val WIDTH = 80
+    const val HEIGHT = 256
+  }
+
+  data class Evidence(val inset: Int, val strong: Boolean)
+
+  private val lit = IntArray(HEIGHT)
+  private val left = IntArray(HEIGHT)
+  private val right = IntArray(HEIGHT)
+  private val bright = IntArray(HEIGHT)
+
+  fun measure(argb: IntArray): Evidence? {
+    for (row in 0 until HEIGHT) {
+      var count = 0
+      var l = 0
+      var r = 0
+      var highlights = 0
+      for (x in 0 until WIDTH) {
+        val c = argb[row * WIDTH + x]
+        val y = 54 * (c shr 16 and 255) + 183 * (c shr 8 and 255) + 19 * (c and 255)
+        if (y >= 11 * 256) {
+          count++
+          if (x < 20) l++
+          if (x >= 60) r++
+        }
+        if (y >= 28 * 256) highlights++
+      }
+      lit[row] = count
+      left[row] = l
+      right[row] = r
+      bright[row] = highlights
+    }
+
+    val top = edge(0, 1)
+    var bottom = edge(HEIGHT - 1, -1)
+    if (top < 0 || bottom < 0) return null
+    // mpv can composite subtitles into the bottom bar. Accept a sparse overlay
+    // only when the mirrored boundary is distinct and the picture starts there.
+    if (bottom < top - 2 && sparseCaptionAboveBoundary(top)) bottom = top
+    if (abs(top - bottom) > 2) return null
+    val upper = boundaryStrength(top, 1)
+    val lower = boundaryStrength(HEIGHT - 1 - bottom, -1)
+    if (min(upper, lower) == 0) return null
+
+    val inset = min(top, bottom).takeIf { it >= 3 } ?: 0
+    var total = 0
+    var broad = 0
+    var highlights = 0
+    var l = 0
+    var r = 0
+    // Each bit represents an outer quarter of the picture in one of four
+    // horizontal bands. Small centered logos and pools of light cannot fill these.
+    var wings = 0
+    val visible = HEIGHT - 2 * inset
+    for (i in 0 until 32) {
+      val row = inset + visible * (2 * i + 1) / 64
+      total += lit[row]
+      highlights += bright[row]
+      l += left[row]
+      r += right[row]
+      if (lit[row] >= 20) broad++
+      if (left[row] >= 5) wings = wings or (1 shl (i / 8))
+      if (right[row] >= 5) wings = wings or (16 shl (i / 8))
+    }
+    if (broad < 18 || total < 800 || highlights < 96 || min(l, r) < 100 ||
+      Integer.bitCount(wings) < 6
+    ) return null
+    return Evidence(inset, min(upper, lower) == 2 && broad >= 24 && highlights >= 256)
+  }
+
+  private fun sparseCaptionAboveBoundary(inset: Int): Boolean {
+    if (inset < 10) return false
+    var rows = 0
+    var pixels = 0
+    for (i in 0 until inset - 1) {
+      val row = HEIGHT - 1 - i
+      if (lit[row] >= 4) {
+        if (i >= inset - 3 || (left[row] >= 10 && right[row] >= 10)) return false
+        rows++
+        pixels += lit[row]
+      }
+    }
+    return rows <= 16 && pixels <= WIDTH * inset / 5 &&
+      boundaryStrength(HEIGHT - 1 - inset, -1) == 2
+  }
+
+  private fun edge(start: Int, direction: Int): Int {
+    for (i in 0 until 72) {
+      val row = start + i * direction
+      if (lit[row] >= 4 || bright[row] >= 2) return i
+    }
+    return -1
+  }
+
+  // Require sustained content on both sides just inside the boundary. Lifted
+  // black levels, isolated stars and a subtitle in a bar do not prove expansion.
+  private fun boundaryStrength(start: Int, direction: Int): Int {
+    var total = 0
+    var highlights = 0
+    var l = 0
+    var r = 0
+    for (i in 1..4) {
+      val row = start + i * direction
+      total += lit[row]
+      highlights += bright[row]
+      l += left[row]
+      r += right[row]
+    }
+    return when {
+      total >= 156 && min(l, r) >= 16 && highlights >= 40 -> 2
+      total >= 90 && min(l, r) >= 8 && highlights >= 8 -> 1
+      else -> 0
+    }
+  }
+}
+
+/** Main-thread state for a single video. Store source insets, independent of screen size. */
+internal class LetterboxTracker {
+  private val known = IntArray(4)
+  private var active = 0
+  private var candidate = 0
+  private var count = 0
+  private var justSwitched = false
+
+  fun reset() {
+    known.fill(0)
+    active = 0
+    interrupt()
+  }
+
+  fun interrupt() {
+    count = 0
+    justSwitched = false
+  }
+
+  fun observe(sample: LetterboxDetector.Evidence?) {
+    if (sample == null) {
+      count = 0
+      return
+    }
+    val edge = sample.inset
+    if (abs(edge - active) <= 2) {
+      // Alternating conflicting samples must not re-arm the instant path.
+      justSwitched = count != 0
+      count = 0
+      return
+    }
+    val match = known.indexOfFirst { it > 0 && abs(edge - it) <= 2 }
+    val target = if (match >= 0) known[match] else edge
+    val familiar = target == 0 || match >= 0
+    // Only switch immediately on clear evidence of a familiar format. After
+    // a switch require one corroboration before reversing a one-frame flash.
+    val required = when {
+      familiar && sample.strong && !justSwitched -> 1
+      familiar || target < active -> 2
+      else -> 3
+    }
+    if (count == 0 || abs(candidate - target) > 2) {
+      candidate = target
+      count = 1
+    } else {
+      candidate = min(candidate, target)
+      count++
+    }
+    if (count < required) return
+    active = if (familiar) target else candidate
+    if (active > 0) {
+      for (i in (if (match >= 0) match else known.lastIndex) downTo 1) known[i] = known[i - 1]
+      known[0] = active
+    }
+    count = 0
+    justSwitched = required == 1
+  }
+
+  fun scale(availableWidth: Int, surfaceWidth: Int): Float {
+    if (surfaceWidth <= 0 || availableWidth <= surfaceWidth) return 1f
+    val height = LetterboxDetector.HEIGHT
+    return min(height.toFloat() / (height - 2 * active), availableWidth.toFloat() / surfaceWidth)
+  }
+}

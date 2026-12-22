@@ -54,6 +54,10 @@ data class AspectRatio(
 fun AspectRatioSheet(
   currentRatio: Double?,
   customRatios: List<AspectRatio>,
+  dynamicCrop: Boolean,
+  dynamicAllowed: Boolean,
+  onDynamicCropChanged: (Boolean) -> Unit,
+  nativeActive: Boolean,
   autoCropEnabled: Boolean,
   autoCropState: AutoCropState,
   autoCropControlEnabled: Boolean,
@@ -95,8 +99,28 @@ fun AspectRatioSheet(
             .padding(bottom = MaterialTheme.spacing.small),
       )
 
+      Row(
+        modifier = Modifier.playerSheetSettingRow(active = dynamicCrop)
+          .clickable(enabled = dynamicAllowed || dynamicCrop) { onDynamicCropChanged(!dynamicCrop) },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.medium),
+      ) {
+        Column(modifier = Modifier.weight(1f)) {
+          Text(androidx.compose.ui.res.stringResource(app.infinity.mpvz.R.string.dynamic_crop))
+          Text(androidx.compose.ui.res.stringResource(
+            if (dynamicAllowed) app.infinity.mpvz.R.string.dynamic_crop_info else app.infinity.mpvz.R.string.dynamic_crop_config,
+          ))
+        }
+        GlassSwitch(
+          checked = dynamicCrop,
+          onCheckedChange = onDynamicCropChanged,
+          enabled = dynamicAllowed || dynamicCrop,
+        )
+      }
+
       val autoCropSummary =
         when {
+          nativeActive -> app.infinity.mpvz.R.string.static_crop_mpv_only
           !autoCropControlEnabled -> app.infinity.mpvz.R.string.ui_auto_crop_black_bars_managed
           !autoCropEnabled -> app.infinity.mpvz.R.string.ui_auto_crop_black_bars_summary
           autoCropState == AutoCropState.ANALYZING -> app.infinity.mpvz.R.string.ui_auto_crop_black_bars_analyzing
@@ -110,7 +134,7 @@ fun AspectRatioSheet(
         modifier =
           Modifier
             .playerSheetSettingRow(active = autoCropEnabled)
-            .clickable(enabled = autoCropControlEnabled) {
+            .clickable(enabled = !nativeActive && autoCropControlEnabled) {
               onAutoCropChanged(!autoCropEnabled)
             },
         verticalAlignment = Alignment.CenterVertically,
@@ -123,7 +147,7 @@ fun AspectRatioSheet(
         GlassSwitch(
           checked = autoCropEnabled,
           onCheckedChange = onAutoCropChanged,
-          enabled = autoCropControlEnabled,
+          enabled = !nativeActive && autoCropControlEnabled,
         )
       }
 

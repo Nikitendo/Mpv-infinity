@@ -384,6 +384,18 @@ class Media3FlowVideoSink(
   private var windowSurface = EGL14.EGL_NO_SURFACE
   private var presentationEglContext = EGL14.EGL_NO_CONTEXT
   private var presentationPbufferSurface = EGL14.EGL_NO_SURFACE
+  // Actual renderer selection, not just eligibility. The stock renderer can win even
+  // on a Flow-capable device. Only Flow restores the source aspect in its final blit.
+  @Volatile var flowRendererActive = false
+  @Volatile private var cropRevision = 0L
+  @Volatile var dynamicCropEnabled = false
+    set(value) {
+      if (field == value) return
+      cropRevision++
+      field = value
+    }
+  private var dynamicRenderer: DynamicCropRenderer? = null
+  private var dynamicCompileFailed = false
   private var presentationBlitProgram = 0
   private var presentationBlitImageLocation = -1
   private var presentationBlitTextureScaleLocation = -1
@@ -1438,6 +1450,9 @@ class Media3FlowVideoSink(
     if (presentationReleaseStarted) return
     presentationReleaseStarted = true
     makePresentationPbufferCurrent()
+    dynamicRenderer?.release()
+    dynamicRenderer = null
+    dynamicCompileFailed = false
     if (presentationBlitProgram != 0) GLES20.glDeleteProgram(presentationBlitProgram)
     presentationBlitProgram = 0
     if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
@@ -2685,29 +2700,49 @@ class Media3FlowVideoSink(
       resumePresentationDrain()
       return
     }
-    val geometry = Media3FlowGeometry.blitGeometry(
-      frame.frameWidth,
-      frame.frameHeight,
-      frame.outputWidth,
-      frame.outputHeight,
-      frame.aspect,
-      pixelWidthHeightRatio = frame.format?.pixelWidthHeightRatio?.takeIf { it.isFinite() && it > 0f } ?: 1f,
-      rotationDegrees = frame.format?.rotationDegrees ?: 0,
-    )
-    val hasLetterbox = geometry.viewportWidth != frame.outputWidth || geometry.viewportHeight != frame.outputHeight
-    if (hasLetterbox) {
-      GLES20.glViewport(0, 0, frame.outputWidth, frame.outputHeight)
-      GLES20.glClearColor(0f, 0f, 0f, 1f)
-      GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+    // The slot fence has signalled. Analyze the actual presentation texture, including
+    // interpolated frames, before submitting this very buffer to the display.
+    val dynamic = dynamicCropEnabled && (frame.format?.rotationDegrees ?: 0) == 0
+    if (dynamic && dynamicRenderer == null && !dynamicCompileFailed) {
+      dynamicRenderer = runCatching { DynamicCropRenderer(appContext) }
+        .onFailure {
+          Log.w(logTag, "Unable to initialize dynamic crop; falling back to Fit", it)
+          dynamicCompileFailed = true
+          consumePresentationGlError()
+        }.getOrNull()
     }
-    GLES20.glViewport(geometry.viewportX, geometry.viewportY, geometry.viewportWidth, geometry.viewportHeight)
-    GLES20.glUseProgram(presentationBlitProgram)
-    bindTextureUnit(0, slot.textureId)
-    GLES20.glUniform1i(presentationBlitImageLocation, 0)
-    GLES20.glUniform2f(presentationBlitTextureScaleLocation, geometry.textureScaleX, geometry.textureScaleY)
-    GLES20.glUniform2f(presentationBlitTextureOffsetLocation, geometry.textureOffsetX, geometry.textureOffsetY)
-    GLES20.glUniform1i(presentationBlitRotationLocation, geometry.rotationDegrees)
-    drawPresentationFullscreenTriangle()
+    val crop = dynamicRenderer
+    if (dynamic && crop != null) {
+      val par = frame.format?.pixelWidthHeightRatio?.takeIf { it.isFinite() && it > 0f } ?: 1f
+      crop.draw(
+        slot.textureId, frame.frameWidth.toFloat() * par / frame.frameHeight,
+        frame.outputWidth, frame.outputHeight, frame.streamGeneration, cropRevision, frame.sourcePtsUs,
+      )
+    } else {
+      val geometry = Media3FlowGeometry.blitGeometry(
+        frame.frameWidth,
+        frame.frameHeight,
+        frame.outputWidth,
+        frame.outputHeight,
+        frame.aspect,
+        pixelWidthHeightRatio = frame.format?.pixelWidthHeightRatio?.takeIf { it.isFinite() && it > 0f } ?: 1f,
+        rotationDegrees = frame.format?.rotationDegrees ?: 0,
+      )
+      val hasLetterbox = geometry.viewportWidth != frame.outputWidth || geometry.viewportHeight != frame.outputHeight
+      if (hasLetterbox) {
+        GLES20.glViewport(0, 0, frame.outputWidth, frame.outputHeight)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+      }
+      GLES20.glViewport(geometry.viewportX, geometry.viewportY, geometry.viewportWidth, geometry.viewportHeight)
+      GLES20.glUseProgram(presentationBlitProgram)
+      bindTextureUnit(0, slot.textureId)
+      GLES20.glUniform1i(presentationBlitImageLocation, 0)
+      GLES20.glUniform2f(presentationBlitTextureScaleLocation, geometry.textureScaleX, geometry.textureScaleY)
+      GLES20.glUniform2f(presentationBlitTextureOffsetLocation, geometry.textureOffsetX, geometry.textureOffsetY)
+      GLES20.glUniform1i(presentationBlitRotationLocation, geometry.rotationDegrees)
+      drawPresentationFullscreenTriangle()
+    }
     val drawError = consumePresentationGlError()
     val presentationTimeSet = EGLExt.eglPresentationTimeANDROID(
       eglDisplay,
@@ -3151,6 +3186,9 @@ class Media3FlowVideoSink(
       return
     }
     destroyWindowSurfaceOnPresentationThread()
+    dynamicRenderer?.release()
+    dynamicRenderer = null
+    dynamicCompileFailed = false
     if (presentationBlitProgram != 0) GLES20.glDeleteProgram(presentationBlitProgram)
     presentationBlitProgram = 0
     if (eglDisplay != EGL14.EGL_NO_DISPLAY) {

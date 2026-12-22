@@ -312,6 +312,10 @@ object MpvConfigControlledFeatures {
   val VIDEO_ASPECT = setOf("video-aspect-override", "panscan")
 
   val AUTO_CROP = setOf("video-crop")
+  val DYNAMIC_CROP = VIDEO_ASPECT + VIDEO_ZOOM + AUTO_CROP + setOf(
+    "keepaspect", "video-unscaled", "video-scale-x", "video-scale-y",
+    "video-pan-x", "video-pan-y", "video-align-x", "video-align-y",
+  )
 
   val HARDWARE_DECODER = setOf("hwdec", "gpu-api", "gpu-context", "vd-lavc-o")
 
