@@ -68,10 +68,18 @@ internal suspend fun refreshCropAfterZoom(
   // successful retry. Never poll a continuously failing surface indefinitely.
   if (measured) return
   waitForRead(MAX_READ_BACKOFF_MS)
-  if (!paused() || validStreak() > 0 || !sample()) return
-  repeat(2) {
-    waitForRead(128L)
-    if (!paused() || validStreak() == 0 || !sample()) return
+  repeat(3) {
+    val before = validStreak()
+    if (!paused() || before >= 3 || !sample()) return
+    // A copy can outlive a tick. Wait for evidence before spending another
+    // copy, with a hard deadline even if PixelCopy never calls back.
+    var ticks = 0
+    do {
+      waitForRead(128L)
+      if (!paused()) return
+      ticks++
+    } while (validStreak() == before && ticks < 4)
+    if (validStreak() <= before) return
   }
 }
 

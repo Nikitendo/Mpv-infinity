@@ -149,24 +149,36 @@ class NativeDynamicCropTest {
   }
 
   @Test fun delayedPausedRetryCanConfirmANewFormat() = kotlinx.coroutines.runBlocking {
-    var recovered = false
-    var streak = 0
-    var attempts = 0
-    refreshCropAfterZoom(
-      paused = { true },
-      sample = {
-        attempts++
-        if (recovered) {
-          tracker.observe(detector.measure(wide))
-          streak++
-        }
-        true
-      },
-      validStreak = { streak },
-      waitForRead = { if (it == 1000L) recovered = true },
-    )
-    assertEquals(12, attempts)
-    assertEquals(wideScale, tracker.scale(2400, 1440), 0f)
+    for (latency in listOf(10L, 210L, 500L, 600L)) {
+      tracker.reset()
+      var recovered = false
+      var remaining = 0L
+      var streak = 0
+      var attempts = 0
+      refreshCropAfterZoom(
+        paused = { true },
+        sample = {
+          attempts++
+          check(remaining <= 0)
+          if (recovered) remaining = latency
+          true
+        },
+        validStreak = { streak },
+        waitForRead = { elapsed ->
+          if (elapsed == 1000L) recovered = true
+          if (remaining > 0) {
+            remaining -= elapsed
+            if (remaining <= 0) {
+              tracker.observe(detector.measure(wide))
+              streak++
+            }
+          }
+        },
+      )
+      val completed = latency <= 512L
+      assertEquals(if (completed) 12 else 10, attempts)
+      assertEquals(if (completed) wideScale else 1f, tracker.scale(2400, 1440), 0f)
+    }
   }
 
   @Test fun failedReadRetriesOnceUnlessZoomOrAnotherReadIntervenes() {

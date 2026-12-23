@@ -14,6 +14,22 @@ import org.junit.Test
 
 class PlaybackStatePersistenceTest {
   @Test
+  fun cropEnableUsesLiveZoomOnlyForTheSameReadyItem() {
+    val session = PlaybackSessionState(
+      phase = PlaybackPhase.READY, generation = 9L, activeGeneration = 9L,
+      currentItem = PlaybackItem("episode", "file:///episode.mkv"),
+    )
+    assertEquals(0.75f, session.zoomBeforeCrop(session, 0.75))
+    assertEquals(0f, session.zoomBeforeCrop(session, 0.0))
+    assertEquals(null, session.zoomBeforeCrop(session, null))
+    assertEquals(null, session.zoomBeforeCrop(session, Double.NaN))
+    assertEquals(null, session.zoomBeforeCrop(session.copy(generation = 10L), 0.75))
+    assertEquals(null, session.zoomBeforeCrop(session.copy(activeGeneration = 8L), 0.75))
+    assertEquals(null, session.zoomBeforeCrop(session.copy(currentItem = null), 0.75))
+    assertEquals(null, session.zoomBeforeCrop(session.copy(phase = PlaybackPhase.LOADING), 0.75))
+  }
+
+  @Test
   fun serviceSaveUsesOnlyTheSameItemsManualCropZoom() {
     val pending = ManualCropZoom(8, "video", 0.75f)
     assertEquals(0.75f, matchingCropZoom(8, "video", pending)?.zoom)

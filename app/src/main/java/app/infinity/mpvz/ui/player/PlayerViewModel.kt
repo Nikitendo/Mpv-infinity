@@ -3081,13 +3081,13 @@ class PlayerViewModel(
   }
 
   // A fresh Activity can join a running session without loading the file again.
-  // Adopt the parked zoom without changing what the live renderer is showing.
+  // A replacement core may be READY before the outgoing screen replayed zoom.
   internal fun adoptMpvCropZoom(generation: Long, mediaId: String) {
     if (isNativeEngineActive() || !dynamicCropApplies()) return
     val saved = PlaybackStateSaveCoordinator.activeCropZoom(PlaybackSession.state.value, generation, mediaId)
     manualCropZoom = saved?.zoom
     savedManualAspect = saved?.manualAspect
-    if (saved != null) _videoZoom.value = saved.visibleZoom
+    if (saved != null) applyVideoZoom(saved.visibleZoom)
   }
 
   internal fun onMpvReloadReady() {
@@ -6904,12 +6904,19 @@ class PlayerViewModel(
   fun setDynamicCrop(enabled: Boolean) {
     if (enabled == playerPreferences.dynamicCrop.get()) return
     if (enabled) {
-      if (!isNativeEngineActive() && MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.DYNAMIC_CROP)) return
+      val manualZoom = if (isNativeEngineActive()) {
+        _videoZoom.value
+      } else {
+        if (MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.DYNAMIC_CROP)) return
+        val session = PlaybackSession.state.value
+        val live = PlaybackSession.getPropertyDouble("video-zoom")
+        session.zoomBeforeCrop(PlaybackSession.state.value, live) ?: return
+      }
       if (playerPreferences.autoCropBlackBars.get()) setAutoCropBlackBars(false)
       if (playerPreferences.rememberVideoAspectPerVideo.get()) {
         savedManualAspect = _videoAspect.value.name to _currentAspectRatio.value.toFloat()
       }
-      rememberCropZoom(_videoZoom.value, 0f)
+      rememberCropZoom(manualZoom, 0f)
       applyVideoZoom(0f)
       resetVideoPan()
       changeVideoAspect(VideoAspect.Fit, showUpdate = false, persistGlobal = false)
@@ -7411,7 +7418,7 @@ class PlayerViewModel(
   private fun restoreManualCropZoom() {
     val saved = manualCropZoom
     manualCropZoom = null
-    if (saved != null && saved != _videoZoom.value) applyVideoZoom(saved)
+    if (saved != null) applyVideoZoom(saved)
   }
 
   fun setVideoZoom(zoom: Float) {

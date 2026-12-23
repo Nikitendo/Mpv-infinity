@@ -56,6 +56,9 @@ class PlaybackStateSaveCoordinatorTest {
       coordinator.manualCropZoom = ManualCropZoom(9L, "episode", 0f)
       coordinator.carryManualCropZoom(7L, 10L, "episode")
       assertEquals(0f, matchingCropZoom(9L, "episode", coordinator.manualCropZoom)?.zoom)
+      coordinator.carryManualCropZoom(9L, 10L, "episode")
+      assertEquals(0f, matchingCropZoom(10L, "episode", coordinator.manualCropZoom)?.zoom)
+      assertEquals(null, matchingCropZoom(9L, "episode", coordinator.manualCropZoom))
     } finally {
       coordinator.manualCropZoom = original
     }
