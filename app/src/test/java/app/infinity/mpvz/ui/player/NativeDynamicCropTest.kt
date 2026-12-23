@@ -73,6 +73,15 @@ class NativeDynamicCropTest {
     assertTrue(stale.substringAfter("nextSample = 0L", "").contains("sample()"))
   }
 
+  @Test fun failedReadSchedulesOnlyOneRetryForTheCurrentFrame() {
+    val controller = File(src, "SurfaceCropController.kt").readText()
+    val retry = controller.substringAfter("if (allowRetry)", "").substringBefore("}, deadline)")
+    assertTrue(controller.contains("requestSample(allowRetry = true)"))
+    assertTrue(retry.contains("main.postAtTime("))
+    assertTrue(retry.contains("token == generation && epoch == sampleEpoch && nextSample == deadline"))
+    assertTrue(retry.contains("requestSample(allowRetry = false)"))
+  }
+
   @Test fun mpvFramingNeverTurnsOffProportionalRendering() {
     val vm = File(src, "PlayerViewModel.kt").readText()
     val sync = vm.substringAfter("private fun syncDynamicCrop()").substringBefore("fun setAutoCropBlackBars(")

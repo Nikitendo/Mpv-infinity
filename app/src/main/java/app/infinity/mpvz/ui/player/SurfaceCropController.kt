@@ -138,6 +138,10 @@ internal class SurfaceCropController(
 
   // One readback in flight, triggered by presentation. No polling while paused.
   fun sample() {
+    requestSample(allowRetry = true)
+  }
+
+  private fun requestSample(allowRetry: Boolean) {
     val target = view ?: return
     val output = surface ?: return
     val now = SystemClock.uptimeMillis()
@@ -175,8 +179,18 @@ internal class SurfaceCropController(
             // Failed reads cannot prove that the bars disappeared. Retry quickly
             // after a transient miss, backing off on unsupported output surfaces.
             if (failed) {
-              nextSample = SystemClock.uptimeMillis() + (64L shl copyFailures).coerceAtMost(1000L)
+              val deadline = SystemClock.uptimeMillis() + (64L shl copyFailures).coerceAtMost(1000L)
+              nextSample = deadline
               copyFailures = (copyFailures + 1).coerceAtMost(4)
+              // A paused frame has no next presentation. Retry it once unless a newer
+              // request, seek or surface has superseded this read.
+              if (allowRetry) {
+                main.postAtTime({
+                  if (token == generation && epoch == sampleEpoch && nextSample == deadline) {
+                    requestSample(allowRetry = false)
+                  }
+                }, deadline)
+              }
             } else {
               copyFailures = 0
             }

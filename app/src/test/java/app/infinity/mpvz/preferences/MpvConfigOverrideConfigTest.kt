@@ -47,6 +47,17 @@ class MpvConfigOverrideConfigTest {
   }
 
   @Test
+  fun negatedGeometryFlagsBlockCropOnlyAsBareTopLevelOptions() {
+    for (flag in listOf("keepaspect", "video-unscaled")) {
+      for (form in listOf(flag, "$flag=no", "no-$flag", "--no-$flag # disabled")) {
+        assertEquals(form, setOf(flag), MpvConfigOverride.optionNamesInConfig(form))
+      }
+    }
+    val ignored = "no-keepaspect=yes\nno-video-zoom\n[conditional]\nno-keepaspect"
+    assertEquals(emptySet<String>(), MpvConfigOverride.optionNamesInConfig(ignored))
+  }
+
+  @Test
   fun blankOrMissingConfigOwnsNothing() {
     assertEquals(emptySet<String>(), MpvConfigOverride.optionNamesInConfig(null))
     assertEquals(emptySet<String>(), MpvConfigOverride.optionNamesInConfig("  \n\n"))

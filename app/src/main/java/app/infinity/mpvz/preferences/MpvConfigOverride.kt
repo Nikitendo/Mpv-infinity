@@ -258,7 +258,13 @@ enum class MpvConfigOverride(
         // A bare flag such as `sub-bold` means `yes`; an empty assignment such as `include=` carries
         // no option value to respect.
         if (name.isEmpty() || (hasValueSyntax && value.isEmpty())) continue
-        if (name in allOptionNames) owned.add(name)
+        // Only bare negations of geometry flags are aliases. Numeric options such as
+        // video-zoom do not accept a no- prefix, and negations cannot take a value.
+        val option = when (withoutFlags) {
+          "no-keepaspect", "no-video-unscaled" -> withoutFlags.removePrefix("no-")
+          else -> name
+        }
+        if (option in allOptionNames) owned.add(option)
       }
       return owned
     }
