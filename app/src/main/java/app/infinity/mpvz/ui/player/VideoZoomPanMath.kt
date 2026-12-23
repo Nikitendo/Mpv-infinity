@@ -184,3 +184,20 @@ object VideoZoomPanMath {
     return (panPx.toDouble() / scaledExtent).coerceIn(-3.0, 3.0)
   }
 }
+
+/** A same-item restart must distinguish a parked pre-crop zoom from a visible pinch. */
+internal data class MpvRestartFraming(
+  val revision: Long,
+  val visibleZoom: Float,
+  val manualZoom: Float?,
+  val panX: Float,
+  val panY: Float,
+) {
+  fun resolve(current: MpvRestartFraming, cropActive: Boolean): MpvRestartFraming {
+    val latest = if (revision == current.revision) this else current
+    return if (cropActive) latest else latest.copy(
+      visibleZoom = latest.manualZoom ?: latest.visibleZoom,
+      manualZoom = null,
+    )
+  }
+}

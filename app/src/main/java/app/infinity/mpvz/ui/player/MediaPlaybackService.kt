@@ -3502,6 +3502,7 @@ class MediaPlaybackService :
       }
     }.getOrNull()
     val speed = nullableDouble("speed")
+    val generation = PlaybackSession.state.value.activeGeneration
     val zoom = nullableDouble("video-zoom")
     val sid = nullableTrack("sid")
     val secondarySid = nullableTrack("secondary-sid")
@@ -3523,10 +3524,18 @@ class MediaPlaybackService :
       playbackSettingsAreKnown = speed != null && zoom != null,
       videoPresentationIsKnown = false,
       playbackSpeed = speed ?: oldState?.playbackSpeed ?: DEFAULT_PLAYBACK_STATE_SPEED,
-      // The service only sees the renderer zoom, not the Activity's saved pre-crop zoom.
       videoZoom = if (playerPreferences.dynamicCrop.get() &&
         !MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.DYNAMIC_CROP)
-      ) null else zoom?.toFloat() ?: oldState?.videoZoom ?: 0f,
+      ) {
+        val session = PlaybackSession.state.value
+        if (generation > 0L && generation == session.activeGeneration &&
+          generation == session.generation && session.currentItem?.stableId == identifier
+        ) {
+          serviceCropZoom(zoom, generation, identifier, PlaybackStateSaveCoordinator.manualCropZoom)
+        } else null
+      } else {
+        zoom?.toFloat() ?: oldState?.videoZoom ?: 0f
+      },
       videoAspect = oldState?.videoAspect ?: "Fit",
       customAspectRatio = oldState?.customAspectRatio ?: -1f,
       sid = sid ?: oldState?.sid ?: -1,

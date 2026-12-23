@@ -14,6 +14,16 @@ import org.junit.Test
 
 class PlaybackStatePersistenceTest {
   @Test
+  fun serviceSaveUsesOnlyTheSameItemsManualCropZoom() {
+    val pending = ManualCropZoom(8, "video", 0.75f)
+    assertEquals(0.75f, serviceCropZoom(0.0, 8, "video", pending))
+    assertEquals(0f, serviceCropZoom(0.0, 8, "video", pending.copy(zoom = 0f)))
+    assertEquals(null, serviceCropZoom(0.0, 9, "video", pending))
+    assertEquals(null, serviceCropZoom(0.0, 8, "other", pending))
+    assertEquals(0.5f, serviceCropZoom(0.5, 9, "other", pending))
+  }
+
+  @Test
   fun temporaryCropZoomPreservesManualZoomWithoutSuppressingSpeedOrAnExplicitReset() {
     val old = entity(lastPosition = 600).copy(videoZoom = 0.45f)
     val temporary = snapshot(currentPosition = 90, duration = 1200, playbackSpeed = 1.25).copy(videoZoom = null)

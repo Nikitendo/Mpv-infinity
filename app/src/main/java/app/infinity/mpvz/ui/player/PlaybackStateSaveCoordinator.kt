@@ -12,6 +12,9 @@ import kotlinx.coroutines.sync.withLock
 
 /** Serializes playback-state writes and prevents an older capture overwriting a newer one. */
 internal object PlaybackStateSaveCoordinator {
+  // Only the current MPV item needs a handoff. Readers verify both identity and generation.
+  @Volatile var manualCropZoom: ManualCropZoom? = null
+
   private val sequence = AtomicLong(0L)
   private val mutex = Mutex()
   private val latestSequences = mutableMapOf<String, Long>()

@@ -902,11 +902,9 @@ class PlayerActivity :
         val queueItemBefore = queueBefore.currentItem?.stableId
         val loopState = viewModel.abLoopState.value
         val savedFraming = viewModel.aspectForPersistence()
-        val zoomRevisionAtCapture = viewModel.zoomRevision
-        val savedZoom = viewModel.manualCropZoom ?: if (viewModel.dynamicCropApplies()) {
-          viewModel.videoZoom.value
-        } else {
-          snapshot.doubleProperties["video-zoom"]?.toFloat() ?: viewModel.videoZoom.value
+        val savedTransform = viewModel.currentMpvFraming().let { framing ->
+          val mpvZoom = snapshot.doubleProperties["video-zoom"]?.toFloat()
+          if (viewModel.dynamicCropApplies() || mpvZoom == null) framing else framing.copy(visibleZoom = mpvZoom)
         }
         val aspect = viewModel.videoAspect.value
         val customAspect = PlaybackSession.getPropertyDouble("video-aspect-override")
@@ -1071,19 +1069,14 @@ class PlayerActivity :
                   val aspectToRestore = if (useCapturedAspect) aspect else viewModel.videoAspect.value
                   val customAspectToRestore =
                     if (useCapturedAspect) customAspect else viewModel.currentAspectRatio.value.toFloat()
-                  if (viewModel.zoomRevision == zoomRevisionAtCapture) {
-                    viewModel.restoreVideoZoom(savedZoom)
-                  } else {
-                    // A more recent toggle or pinch supersedes the captured renderer state.
-                    viewModel.reapplyVideoZoom()
-                  }
                   if (viewModel.dynamicCropApplies()) {
-                    viewModel.resetVideoPan()
                     val framing = if (useCapturedAspect) savedFraming else viewModel.aspectForPersistence()
                     viewModel.restoreVideoAspect(framing.first, framing.second, showUpdate = false)
                   } else {
                     viewModel.restoreVideoAspect(aspectToRestore.name, customAspectToRestore, showUpdate = false)
                   }
+                  // Pan normalization uses the restored aspect and the visible (not parked) zoom.
+                  viewModel.restoreMpvFraming(savedTransform)
                   viewModel.restoreABLoopState(loopState)
                   true
                 }
@@ -3386,10 +3379,16 @@ class PlayerActivity :
                     waitingForRedraw = true
                     crop.onSeek()
                     if (unzoomed) {
-                      // Allow mpv to redraw before sampling. Paused time-pos may never emit again.
-                      delay(32L)
+                      // mpv's property setter has no presentation fence. A paused VO can
+                      // still expose the previous buffer, so recheck after the first read.
+                      delay(if (paused.value == true) 96L else 32L)
                       waitingForRedraw = false
                       crop.sample()
+                      repeat(2) {
+                        if (paused.value != true) return@zoom
+                        delay(128L)
+                        if (paused.value == true) crop.sample()
+                      }
                     }
                   }
                 }

@@ -93,6 +93,17 @@ class NativeDynamicCropTest {
     assertFalse(clock.advanced(20.8, 120_200, 4.0))
   }
 
+  @Test fun sameItemRestartPreservesVisiblePinchPanAndNewerGestures() {
+    val parked = MpvRestartFraming(1, 0f, 0.6f, 0f, 0f)
+    assertEquals(parked, parked.resolve(parked, cropActive = true))
+    assertEquals(0.6f, parked.resolve(parked, cropActive = false).visibleZoom, 0f)
+    val pinch = MpvRestartFraming(2, 1.2f, 1.2f, 120f, -80f)
+    assertEquals(pinch, pinch.resolve(pinch, cropActive = true))
+    assertEquals(pinch, parked.resolve(pinch, cropActive = true))
+    val reset = MpvRestartFraming(3, 0f, null, 0f, 0f)
+    assertEquals(reset, pinch.resolve(reset, cropActive = false))
+  }
+
   @Test fun failedReadRetriesOnceUnlessZoomOrAnotherReadIntervenes() {
     var now = 100L
     var zoom = 0f

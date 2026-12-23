@@ -24,6 +24,22 @@ internal fun secondarySubtitleSpeedForRestore(
   primarySpeed: Double,
 ): Double = savedSpeed.takeIf { it in 0.1..10.0 } ?: primarySpeed
 
+/** The service may win the save race after the Activity goes into the background. */
+internal data class ManualCropZoom(val generation: Long, val mediaId: String, val zoom: Float)
+
+internal fun serviceCropZoom(
+  rendererZoom: Double?,
+  generation: Long,
+  mediaId: String,
+  manual: ManualCropZoom?,
+): Float? {
+  if (generation > 0L && manual != null && manual.generation == generation && manual.mediaId == mediaId) {
+    return manual.zoom
+  }
+  // With no matching Activity, a nonzero pinch is meaningful. Fit alone is ambiguous.
+  return rendererZoom?.takeIf { it.isFinite() && it != 0.0 }?.toFloat()
+}
+
 internal data class PlaybackStateSnapshot(
   val mediaIdentifier: String,
   val mediaTitle: String,
