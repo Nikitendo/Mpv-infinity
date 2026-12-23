@@ -1062,8 +1062,12 @@ class PlayerActivity :
                     state.doubleProperties.forEach { (key, value) ->
                       if (key != "video-zoom") {
                         PlaybackSession.setPropertyDouble(key, value)
-                      } else if (replay.revision == viewModel.zoomRevision) {
-                        PlaybackSession.setPropertyDouble(key, replay.visibleZoom.toDouble())
+                      } else {
+                        runIfActivePlaybackOwner {
+                          if (stillCurrent() && replay.revision == viewModel.zoomRevision) {
+                            PlaybackSession.setPropertyDouble(key, replay.visibleZoom.toDouble())
+                          }
+                        }
                       }
                     }
                     state.stringProperties.forEach { (key, value) ->

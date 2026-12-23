@@ -235,6 +235,55 @@ class NativeDynamicCropTest {
     assertEquals(2, started)
   }
 
+  @Test fun controllerRecoveryDistinguishesFailedCopiesFromAmbiguousPixels() = kotlinx.coroutines.runBlocking {
+    for (failure in listOf(false, true)) for (resume in listOf(false, true)) {
+      var paused = true
+      var pending = false
+      var copies = 0
+      val queue = ArrayDeque<() -> Unit>()
+      val refresh = SurfaceCropController.PausedRefresh(
+        requestSample = {
+          check(!pending)
+          pending = true
+          copies++
+          true
+        },
+        pending = { pending },
+        eligible = { true },
+        postNext = { queue.addLast(it) },
+      )
+      refresh.start({ paused }) {
+        if (pending) {
+          pending = false
+          refresh.finish(null, failed = true)
+        }
+      }
+      assertEquals(10, copies)
+      assertTrue(pending)
+      pending = false
+      refresh.finish(null, failed = failure)
+      assertEquals(if (failure) 0 else 1, queue.size)
+      if (resume) paused = false
+      repeat(3) {
+        queue.removeFirstOrNull()?.invoke()
+        if (pending) {
+          pending = false
+          refresh.finish(null, failed = false)
+        }
+      }
+      assertEquals(if (failure || resume) 10 else 12, copies)
+      assertTrue(queue.isEmpty())
+    }
+  }
+
+  @Test fun openingTheZoomSheetDoesNotEditTheParkedZoom() {
+    val sheet = File(src, "controls/components/sheets/VideoZoomSheet.kt").readText()
+    val init = sheet.substringAfter("val panAndZoomEnabled by").substringBefore("PlayerSheet(onDismissRequest")
+    assertFalse(init.contains("onSetVideoZoom"))
+    assertTrue(sheet.substringAfter("onZoomChange = {").substringBefore("onSetAsDefault =").contains("onSetVideoZoom(newZoom)"))
+    assertTrue(sheet.substringAfter("onReset = {").substringBefore("onPanAndZoomToggle =").contains("onSetVideoZoom(0f)"))
+  }
+
   @Test fun failedReadRetriesOnceUnlessZoomOrAnotherReadIntervenes() {
     var now = 100L
     var zoom = 0f

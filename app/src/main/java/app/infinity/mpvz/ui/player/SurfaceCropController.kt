@@ -73,7 +73,7 @@ internal suspend fun refreshCropAfterZoom(
 // A failed or stalled copy produces no callback and no further wakeups.
 internal fun recoverPausedCrop(
   eligible: () -> Boolean,
-  request: (onValid: () -> Unit) -> Unit,
+  request: (onCopied: () -> Unit) -> Unit,
   postNext: (() -> Unit) -> Unit,
 ) {
   fun read(remaining: Int) {
@@ -146,8 +146,12 @@ internal class SurfaceCropController(
   private val detector = LetterboxDetector()
   private val tracker = LetterboxTracker()
   private var sampleEpoch = 0L
-  private var validStreak = 0
-  private var onValidRecovery: (() -> Unit)? = null
+  private val refresh = PausedRefresh(
+    requestSample = ::requestSample,
+    pending = { pending },
+    eligible = eligible,
+    postNext = { next -> main.postDelayed({ next() }, 128L) },
+  )
   private val reads = CropReadSchedule(
     eligible,
     postAt = { deadline, retry -> main.postAtTime({ retry() }, deadline) },
@@ -197,30 +201,56 @@ internal class SurfaceCropController(
     sample()
   }
 
+  /** Main-thread owner of the paused read callbacks. At most one copy can be pending. */
+  internal class PausedRefresh(
+    private val requestSample: (Boolean) -> Boolean,
+    private val pending: () -> Boolean,
+    private val eligible: () -> Boolean,
+    private val postNext: (() -> Unit) -> Unit,
+  ) {
+    private var validStreak = 0
+    private var onCopied: (() -> Unit)? = null
+
+    suspend fun start(paused: () -> Boolean, waitForRead: suspend (Long) -> Unit) {
+      refreshCropAfterZoom(
+        paused = paused,
+        sample = { requestSample(!paused()) },
+        validStreak = { validStreak },
+        recover = {
+          recoverPausedCrop(
+            eligible = { paused() && eligible() && validStreak < 3 },
+            request = { success ->
+              if (pending() || requestSample(false)) onCopied = success
+            },
+            postNext = postNext,
+          )
+        },
+        waitForRead = waitForRead,
+      )
+    }
+
+    fun finish(result: LetterboxDetector.Evidence?, failed: Boolean) {
+      val callback = onCopied
+      onCopied = null
+      validStreak = if (result == null) 0 else (validStreak + 1).coerceAtMost(3)
+      // Dark or ambiguous pixels are a successful copy, even without crop evidence.
+      if (!failed) callback?.invoke()
+    }
+
+    fun reset() {
+      onCopied = null
+      validStreak = 0
+    }
+  }
+
   suspend fun refreshAfterZoom(paused: () -> Boolean, waitForRead: suspend (Long) -> Unit) {
     val epoch = sampleEpoch
-    refreshCropAfterZoom(
-      paused = { epoch == sampleEpoch && paused() },
-      sample = { requestSample(allowRetry = !paused()) },
-      validStreak = { validStreak },
-      recover = {
-        recoverPausedCrop(
-          eligible = { epoch == sampleEpoch && paused() && eligible() && validStreak < 3 },
-          request = { onValid ->
-            // A slow copy from the initial burst may still own the only slot.
-            if (pending || requestSample(allowRetry = false)) onValidRecovery = onValid
-          },
-          postNext = { next -> main.postDelayed({ next() }, 128L) },
-        )
-      },
-      waitForRead = waitForRead,
-    )
+    refresh.start({ epoch == sampleEpoch && paused() }, waitForRead)
   }
 
   fun onSeek() {
     sampleEpoch++
-    onValidRecovery = null
-    validStreak = 0
+    refresh.reset()
     reads.reset()
     tracker.interrupt()
   }
@@ -306,21 +336,20 @@ internal class SurfaceCropController(
       fun finish(result: LetterboxDetector.Evidence?, failed: Boolean = false) {
         main.post {
           pending = false
-          val recovery = onValidRecovery
-          onValidRecovery = null
           if (token != generation || epoch != sampleEpoch ||
             w != pictureWidth(output) || h != output.height || maxWidth != target.width
           ) {
             // A paused seek may have delivered its only frame while this copy was pending.
             reads.reset()
-            if (sample()) onValidRecovery = recovery
+            if (!sample()) refresh.reset()
           } else if (eligible()) {
             // A pinch may also have started while PixelCopy was in flight.
             if (failed) reads.failed(SystemClock.uptimeMillis(), allowRetry) else reads.succeeded()
             tracker.observe(result)
-            validStreak = if (result == null) 0 else (validStreak + 1).coerceAtMost(3)
+            refresh.finish(result, failed)
             resize()
-            if (result != null) recovery?.invoke()
+          } else {
+            refresh.reset()
           }
         }
       }

@@ -34,7 +34,6 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +53,7 @@ import org.koin.compose.koinInject
 @Composable
 fun VideoZoomSheet(
   videoZoom: Float,
+  nativeActive: Boolean,
   onSetVideoZoom: (Float) -> Unit,
   onResetVideoPan: () -> Unit,
   onDismissRequest: () -> Unit,
@@ -64,17 +64,13 @@ fun VideoZoomSheet(
   val playerPreferences = koinInject<PlayerPreferences>()
   val defaultZoom by playerPreferences.defaultVideoZoom.collectAsState()
   val panAndZoomEnabled by playerPreferences.panAndZoomEnabled.collectAsState()
-  var zoom by remember { mutableFloatStateOf(videoZoom) }
+  var zoom by remember(videoZoom, nativeActive) { mutableFloatStateOf(videoZoom) }
 
-  val currentOnSetVideoZoom by rememberUpdatedState(onSetVideoZoom)
-
-  LaunchedEffect(Unit) {
-    val mpvZoom = PlaybackSession.getPropertyDouble("video-zoom")?.toFloat() ?: videoZoom
-    zoom = mpvZoom
-  }
-
-  LaunchedEffect(zoom) {
-    if (zoomControlEnabled) currentOnSetVideoZoom(zoom)
+  // Opening the sheet must not turn the renderer's temporary Fit into a manual edit.
+  LaunchedEffect(nativeActive) {
+    if (!nativeActive) {
+      PlaybackSession.getPropertyDoubleNow("video-zoom")?.takeIf { it.isFinite() }?.let { zoom = it.toFloat() }
+    }
   }
 
   PlayerSheet(onDismissRequest = onDismissRequest) {
@@ -82,13 +78,19 @@ fun VideoZoomSheet(
       zoom = zoom,
       defaultZoom = defaultZoom,
       panAndZoomEnabled = panAndZoomEnabled,
-      onZoomChange = { newZoom -> zoom = newZoom },
+      onZoomChange = { newZoom ->
+        if (zoomControlEnabled) {
+          zoom = newZoom
+          onSetVideoZoom(newZoom)
+        }
+      },
       onSetAsDefault = {
         if (zoomControlEnabled) playerPreferences.defaultVideoZoom.set(zoom)
       },
       onReset = {
         if (zoomControlEnabled) {
           zoom = 0f
+          onSetVideoZoom(0f)
           playerPreferences.defaultVideoZoom.set(0f)
         }
         if (panControlEnabled) onResetVideoPan()

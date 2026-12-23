@@ -451,6 +451,7 @@ fun PlayerSheets(
       val videoZoom by viewModel.videoZoom.composeCollectAsState()
       VideoZoomSheet(
         videoZoom = videoZoom,
+        nativeActive = nativeActive,
         onSetVideoZoom = viewModel::setVideoZoom,
         onResetVideoPan = viewModel::resetVideoPan,
         onDismissRequest = onDismissRequest,
