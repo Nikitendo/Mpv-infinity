@@ -3531,7 +3531,7 @@ class MediaPlaybackService :
         if (generation > 0L && generation == session.activeGeneration &&
           generation == session.generation && session.currentItem?.stableId == identifier
         ) {
-          serviceCropZoom(zoom, generation, identifier, PlaybackStateSaveCoordinator.manualCropZoom)
+          serviceCropZoom(generation, identifier, PlaybackStateSaveCoordinator.manualCropZoom)
         } else null
       } else {
         zoom?.toFloat() ?: oldState?.videoZoom ?: 0f

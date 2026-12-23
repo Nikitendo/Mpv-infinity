@@ -3383,12 +3383,11 @@ class PlayerActivity :
                       // still expose the previous buffer, so recheck after the first read.
                       delay(if (paused.value == true) 96L else 32L)
                       waitingForRedraw = false
-                      crop.sample()
-                      repeat(2) {
-                        if (paused.value != true) return@zoom
-                        delay(128L)
-                        if (paused.value == true) crop.sample()
-                      }
+                      refreshCropAfterZoom(
+                        paused = { paused.value == true },
+                        sample = crop::sample,
+                        waitForRead = { delay(128L) },
+                      )
                     }
                   }
                 }

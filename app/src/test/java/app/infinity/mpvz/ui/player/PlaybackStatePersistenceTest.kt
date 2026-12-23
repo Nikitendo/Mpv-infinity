@@ -16,11 +16,14 @@ class PlaybackStatePersistenceTest {
   @Test
   fun serviceSaveUsesOnlyTheSameItemsManualCropZoom() {
     val pending = ManualCropZoom(8, "video", 0.75f)
-    assertEquals(0.75f, serviceCropZoom(0.0, 8, "video", pending))
-    assertEquals(0f, serviceCropZoom(0.0, 8, "video", pending.copy(zoom = 0f)))
-    assertEquals(null, serviceCropZoom(0.0, 9, "video", pending))
-    assertEquals(null, serviceCropZoom(0.0, 8, "other", pending))
-    assertEquals(0.5f, serviceCropZoom(0.5, 9, "other", pending))
+    assertEquals(0.75f, serviceCropZoom(8, "video", pending))
+    assertEquals(0f, serviceCropZoom(8, "video", pending.copy(zoom = 0f)))
+    assertEquals(null, serviceCropZoom(9, "video", pending))
+    assertEquals(null, serviceCropZoom(8, "other", pending))
+    assertEquals(null, serviceCropZoom(9, "other", null))
+    val other = entity(lastPosition = 15).copy(videoZoom = 0.25f)
+    val advanced = snapshot(currentPosition = 22, duration = 100).copy(videoZoom = serviceCropZoom(9, "other", pending))
+    assertEquals(0.25f, PlaybackStatePersistence.buildEntity(other, advanced, true, 80).videoZoom, 0f)
   }
 
   @Test

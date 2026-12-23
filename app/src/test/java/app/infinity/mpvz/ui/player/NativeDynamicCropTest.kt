@@ -104,6 +104,32 @@ class NativeDynamicCropTest {
     assertEquals(reset, pinch.resolve(reset, cropActive = false))
   }
 
+  @Test fun pausedZoomResetToleratesBusyCopiesAndAnInconclusiveRead() = kotlinx.coroutines.runBlocking {
+    for (miss in 0 until 6) {
+      tracker.reset()
+      var attempts = 0
+      var accepted = 0
+      refreshCropAfterZoom(
+        paused = { true },
+        sample = {
+          val busy = attempts++ % 2 == 0
+          if (!busy) tracker.observe(if (accepted++ == miss) null else detector.measure(wide))
+          !busy
+        },
+        waitForRead = {},
+      )
+      assertEquals(6, accepted)
+      assertEquals(wideScale, tracker.scale(2400, 1440), 0f)
+    }
+    var stalled = 0
+    refreshCropAfterZoom({ true }, { stalled++; false }, {})
+    assertEquals(12, stalled)
+    var paused = true
+    var started = 0
+    refreshCropAfterZoom({ paused }, { started++; true }, { paused = false })
+    assertEquals(1, started)
+  }
+
   @Test fun failedReadRetriesOnceUnlessZoomOrAnotherReadIntervenes() {
     var now = 100L
     var zoom = 0f

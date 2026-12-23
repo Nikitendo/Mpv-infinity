@@ -27,18 +27,10 @@ internal fun secondarySubtitleSpeedForRestore(
 /** The service may win the save race after the Activity goes into the background. */
 internal data class ManualCropZoom(val generation: Long, val mediaId: String, val zoom: Float)
 
-internal fun serviceCropZoom(
-  rendererZoom: Double?,
-  generation: Long,
-  mediaId: String,
-  manual: ManualCropZoom?,
-): Float? {
-  if (generation > 0L && manual != null && manual.generation == generation && manual.mediaId == mediaId) {
-    return manual.zoom
-  }
-  // With no matching Activity, a nonzero pinch is meaningful. Fit alone is ambiguous.
-  return rendererZoom?.takeIf { it.isFinite() && it != 0.0 }?.toFloat()
-}
+// Even nonzero renderer zoom may have survived a playlist advance. Without an
+// item-specific handoff, preserve the destination video's previous database value.
+internal fun serviceCropZoom(generation: Long, mediaId: String, manual: ManualCropZoom?): Float? =
+  manual?.takeIf { generation > 0L && it.generation == generation && it.mediaId == mediaId }?.zoom
 
 internal data class PlaybackStateSnapshot(
   val mediaIdentifier: String,

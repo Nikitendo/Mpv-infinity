@@ -41,6 +41,27 @@ internal class CropPlaybackClock {
   }
 }
 
+/**
+ * After a paused zoom reset, six accepted reads allow three consecutive samples
+ * even if one frame is inconclusive. Busy PixelCopy slots do not spend that budget.
+ * Limit wakeups too, in case the surface becomes unavailable or a copy stalls.
+ */
+internal suspend fun refreshCropAfterZoom(
+  paused: () -> Boolean,
+  sample: () -> Boolean,
+  waitForRead: suspend () -> Unit,
+) {
+  var remaining = 6
+  repeat(12) {
+    if (it != 0) {
+      if (!paused()) return
+      waitForRead()
+      if (!paused()) return
+    }
+    if (sample() && --remaining == 0) return
+  }
+}
+
 /** Main-thread timing of surface reads. A retry never schedules a second retry. */
 internal class CropReadSchedule(
   private val eligible: () -> Boolean,
@@ -205,28 +226,26 @@ internal class SurfaceCropController(
     applyScale(value)
   }
 
-  // One readback in flight, triggered by presentation. No polling while paused.
-  fun sample() {
-    requestSample(allowRetry = true)
-  }
+  // True only when a read was accepted. At most one readback can be in flight.
+  fun sample(): Boolean = requestSample(allowRetry = true)
 
-  private fun requestSample(allowRetry: Boolean) {
-    val target = view ?: return
-    val output = surface ?: return
+  private fun requestSample(allowRetry: Boolean): Boolean {
+    val target = view ?: return false
+    val output = surface ?: return false
     val now = SystemClock.uptimeMillis()
-    if (pending || !reads.ready(now) || !output.isShown) return
+    if (pending || !reads.ready(now) || !output.isShown) return false
     val w = pictureWidth(output)
     val h = output.height
     val maxWidth = target.width
     val source = output.holder.surface
-    if (w <= 0 || h <= 0 || maxWidth <= w || !source.isValid) return
+    if (w <= 0 || h <= 0 || maxWidth <= w || !source.isValid) return false
     // PixelCopy reads the original buffer, independently of the applied View scale.
     // Avoid feeding either the pillarboxes or the previous zoom back to detection.
     val rect = if (fittedAspect != null) {
       val frame = output.holder.surfaceFrame
       val bufferWidth = frame.width()
       val bufferHeight = frame.height()
-      if (bufferWidth <= 0 || bufferHeight <= 0) return
+      if (bufferWidth <= 0 || bufferHeight <= 0) return false
       val side = ((output.width - w).toLong() * bufferWidth / (2L * output.width)).toInt()
       Rect(side, 0, bufferWidth - side, bufferHeight)
     } else null
@@ -266,5 +285,6 @@ internal class SurfaceCropController(
         finish(null, failed = true)
       }
     }
+    return true
   }
 }
