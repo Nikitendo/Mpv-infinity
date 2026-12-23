@@ -2249,6 +2249,9 @@ class PlayerViewModel(
   private var savedManualAspect: Pair<String, Float>? = null
   internal var manualCropZoom: Float? = null
     private set
+  // Main-thread saves and renderer restarts may span several user gestures or toggles.
+  internal var zoomRevision = 0L
+    private set
 
   val videoAspect: StateFlow<VideoAspect> = _videoAspect.asStateFlow()
 
@@ -3063,6 +3066,14 @@ class PlayerViewModel(
       charging = charging,
       plugged = pluggedExtra != 0,
     )
+  }
+
+  internal fun onSameVideoReloadStarted() {
+    val zoom = manualCropZoom
+    val aspect = savedManualAspect
+    onVideoLoadStarted()
+    manualCropZoom = zoom
+    savedManualAspect = aspect
   }
 
   fun onVideoLoadStarted() {
@@ -6856,6 +6867,7 @@ class PlayerViewModel(
   private fun stopDynamicCropForManualAspect() {
     if (!playerPreferences.dynamicCrop.get()) return
     savedManualAspect = null
+    zoomRevision++
     playerPreferences.dynamicCrop.set(false)
     syncDynamicCrop()
     restoreManualCropZoom()
@@ -6874,6 +6886,7 @@ class PlayerViewModel(
       resetVideoPan()
       changeVideoAspect(VideoAspect.Fit, showUpdate = false, persistGlobal = false)
     }
+    zoomRevision++
     playerPreferences.dynamicCrop.set(enabled)
     syncDynamicCrop()
     if (!enabled) {
@@ -7374,9 +7387,12 @@ class PlayerViewModel(
   }
 
   fun setVideoZoom(zoom: Float) {
+    zoomRevision++
     applyVideoZoom(zoom)
     if (dynamicCropApplies()) manualCropZoom = _videoZoom.value
   }
+
+  internal fun reapplyVideoZoom() = applyVideoZoom(_videoZoom.value)
 
   private fun applyVideoZoom(zoom: Float) {
     val clampedZoom = zoom.coerceIn(VideoZoomPanMath.MIN_ZOOM, VideoZoomPanMath.MAX_ZOOM)
@@ -7424,6 +7440,7 @@ class PlayerViewModel(
     y: Float,
   ) {
     val clampedZoom = zoom.coerceIn(VideoZoomPanMath.MIN_ZOOM, VideoZoomPanMath.MAX_ZOOM)
+    zoomRevision++
     if (dynamicCropApplies()) manualCropZoom = clampedZoom
     val attachedHost = hostOrNull
     if (attachedHost?.isNativeEngineActive() == true) {

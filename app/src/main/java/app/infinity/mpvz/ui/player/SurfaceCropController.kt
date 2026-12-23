@@ -21,6 +21,26 @@ internal fun cropClockJump(deltaSeconds: Double, elapsedMs: Long, speed: Double?
   return deltaSeconds < -0.1 || deltaSeconds > expected + 0.5
 }
 
+/** Keep the media baseline across a pause, but exclude paused time from expected playback. */
+internal class CropPlaybackClock {
+  private var lastTime: Double? = null
+  private var lastUpdate = 0L
+  private var paused = false
+
+  fun onPauseChanged(value: Boolean, now: Long) {
+    if (paused && !value) lastUpdate = now
+    paused = value
+  }
+
+  fun advanced(seconds: Double, now: Long, speed: Double?): Boolean {
+    val delta = seconds - (lastTime ?: seconds)
+    val jump = cropClockJump(delta, now - lastUpdate, speed, paused)
+    lastUpdate = now
+    lastTime = seconds
+    return jump
+  }
+}
+
 /** Main-thread timing of surface reads. A retry never schedules a second retry. */
 internal class CropReadSchedule(
   private val eligible: () -> Boolean,

@@ -902,7 +902,12 @@ class PlayerActivity :
         val queueItemBefore = queueBefore.currentItem?.stableId
         val loopState = viewModel.abLoopState.value
         val savedFraming = viewModel.aspectForPersistence()
-        val savedZoom = viewModel.manualCropZoom ?: viewModel.videoZoom.value
+        val zoomRevisionAtCapture = viewModel.zoomRevision
+        val savedZoom = viewModel.manualCropZoom ?: if (viewModel.dynamicCropApplies()) {
+          viewModel.videoZoom.value
+        } else {
+          snapshot.doubleProperties["video-zoom"]?.toFloat() ?: viewModel.videoZoom.value
+        }
         val aspect = viewModel.videoAspect.value
         val customAspect = PlaybackSession.getPropertyDouble("video-aspect-override")
           ?.toFloat()?.takeIf { it > 0f } ?: 0f
@@ -966,7 +971,7 @@ class PlayerActivity :
                   player.forceMpvInterpolationOwner = true
                   player.releaseSurface()
                   isReady = false
-                  viewModel.onVideoLoadStarted()
+                  viewModel.onSameVideoReloadStarted()
                 }
                 if (!stillCurrent()) return null
                 coreReplacementStarted = true
@@ -1050,7 +1055,10 @@ class PlayerActivity :
                 if (!stillCurrent()) return false
                 mpvInterpolationNativeWork.execute {
                   if (stillCurrent()) {
-                    state.doubleProperties.forEach { (key, value) -> PlaybackSession.setPropertyDouble(key, value) }
+                    state.doubleProperties.forEach { (key, value) ->
+                      // Restore zoom on Main once the latest crop preference is known.
+                      if (key != "video-zoom") PlaybackSession.setPropertyDouble(key, value)
+                    }
                     state.stringProperties.forEach { (key, value) ->
                       if (key != "video-aspect-override") PlaybackSession.setPropertyString(key, value)
                     }
@@ -1063,13 +1071,17 @@ class PlayerActivity :
                   val aspectToRestore = if (useCapturedAspect) aspect else viewModel.videoAspect.value
                   val customAspectToRestore =
                     if (useCapturedAspect) customAspect else viewModel.currentAspectRatio.value.toFloat()
+                  if (viewModel.zoomRevision == zoomRevisionAtCapture) {
+                    viewModel.restoreVideoZoom(savedZoom)
+                  } else {
+                    // A more recent toggle or pinch supersedes the captured renderer state.
+                    viewModel.reapplyVideoZoom()
+                  }
                   if (viewModel.dynamicCropApplies()) {
-                    viewModel.restoreVideoZoom(viewModel.manualCropZoom ?: savedZoom)
                     viewModel.resetVideoPan()
                     val framing = if (useCapturedAspect) savedFraming else viewModel.aspectForPersistence()
                     viewModel.restoreVideoAspect(framing.first, framing.second, showUpdate = false)
                   } else {
-                    state.doubleProperties["video-zoom"]?.let { viewModel.setVideoZoom(it.toFloat()) }
                     viewModel.restoreVideoAspect(aspectToRestore.name, customAspectToRestore, showUpdate = false)
                   }
                   viewModel.restoreABLoopState(loopState)
@@ -3335,8 +3347,12 @@ class PlayerActivity :
 
   private fun observeMpvFraming() {
     lifecycleScope.launch {
+      var waitingForRedraw = false
       val crop = SurfaceCropController(
-        eligible = { viewModel.videoZoom.value == 0f && viewModel.mpvDynamicCrop.value && !isNativeEngineActive() },
+        eligible = {
+          !waitingForRedraw && viewModel.videoZoom.value == 0f &&
+            viewModel.mpvDynamicCrop.value && !isNativeEngineActive()
+        },
       ) { mpvCropScale.value = it }
       try {
         repeatOnLifecycle(Lifecycle.State.STARTED) {
@@ -3353,22 +3369,37 @@ class PlayerActivity :
             ) session.generation to aspect else null
           }.distinctUntilChanged().collectLatest { target ->
             if (target == null || isNativeEngineActive()) return@collectLatest
+            waitingForRedraw = viewModel.videoZoom.value != 0f
             crop.attachMpv(binding.player, target.second)
-            var lastTime: Double? = null
-            var lastUpdate = 0L
-            val speed = PlaybackSession.propDouble["speed"]
-            val paused = PlaybackSession.propBoolean["pause"]
             try {
-              // Consume the existing playback clock. No property polling or recurring
-              // capture timer while paused. Never use a zoomed mpv buffer as evidence.
-              PlaybackSession.propDouble["time-pos"].collect { seconds ->
-                if (seconds == null || !seconds.isFinite() || viewModel.videoZoom.value != 0f) return@collect
-                val delta = seconds - (lastTime ?: seconds)
-                val now = android.os.SystemClock.uptimeMillis()
-                if (cropClockJump(delta, now - lastUpdate, speed.value, paused.value == true)) crop.onSeek()
-                lastUpdate = now
-                lastTime = seconds
-                crop.sample()
+              coroutineScope {
+                val clock = CropPlaybackClock()
+                val speed = PlaybackSession.propDouble["speed"]
+                val paused = PlaybackSession.propBoolean["pause"]
+                launch {
+                  paused.collect { clock.onPauseChanged(it == true, android.os.SystemClock.uptimeMillis()) }
+                }
+                launch {
+                  viewModel.videoZoom.map { it == 0f }.distinctUntilChanged().collectLatest zoom@{ unzoomed ->
+                    if (unzoomed && !waitingForRedraw) return@zoom
+                    // Invalidate pending copies across a pinch without clearing the last good crop.
+                    waitingForRedraw = true
+                    crop.onSeek()
+                    if (unzoomed) {
+                      // Allow mpv to redraw before sampling. Paused time-pos may never emit again.
+                      delay(32L)
+                      waitingForRedraw = false
+                      crop.sample()
+                    }
+                  }
+                }
+                PlaybackSession.propDouble["time-pos"].collect { seconds ->
+                  if (seconds == null || !seconds.isFinite()) return@collect
+                  val now = android.os.SystemClock.uptimeMillis()
+                  clock.onPauseChanged(paused.value == true, now)
+                  if (clock.advanced(seconds, now, speed.value)) crop.onSeek()
+                  crop.sample()
+                }
               }
             } finally {
               crop.detach()
@@ -8259,6 +8290,7 @@ class PlayerActivity :
       val expectedFallbackPosition = viewModel.pos ?: 0
       val expectedFallbackDuration = viewModel.duration ?: 0
       val cropActive = viewModel.dynamicCropApplies()
+      val zoomRevision = viewModel.zoomRevision
       val expectedVideoZoom = if (cropActive) viewModel.manualCropZoom else viewModel.videoZoom.value
       val (expectedVideoAspect, expectedCustomAspectRatio) = viewModel.aspectForPersistence()
       val expectedSubtitleState = viewModel.snapshotExternalSubtitleState() ?: return
@@ -8307,6 +8339,8 @@ class PlayerActivity :
               currentState.generation == expectedGeneration &&
               currentState.activeGeneration == expectedActiveGeneration &&
               currentSaveId == expectedSaveId &&
+              viewModel.zoomRevision == zoomRevision &&
+              viewModel.dynamicCropApplies() == cropActive &&
               viewModel.isExternalSubtitleStateStable(expectedSubtitleState.revision)
             ) {
               if (persistPlaybackStateSnapshot(snapshot, immediate = false) != null) {

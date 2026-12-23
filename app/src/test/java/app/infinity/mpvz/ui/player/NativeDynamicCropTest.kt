@@ -81,6 +81,18 @@ class NativeDynamicCropTest {
     assertTrue(cropClockJump(-2.0, 20, 1.0, paused = false))
   }
 
+  @Test fun aLongPauseCannotMaskASeekOnTheFirstResumedFrame() {
+    val clock = CropPlaybackClock()
+    assertFalse(clock.advanced(10.0, 100, 1.0))
+    clock.onPauseChanged(true, 200)
+    clock.onPauseChanged(false, 60_000)
+    assertTrue(clock.advanced(15.0, 60_020, 1.0))
+    clock.onPauseChanged(true, 60_030)
+    assertTrue(clock.advanced(20.0, 90_000, 1.0))
+    clock.onPauseChanged(false, 120_000)
+    assertFalse(clock.advanced(20.8, 120_200, 4.0))
+  }
+
   @Test fun failedReadRetriesOnceUnlessZoomOrAnotherReadIntervenes() {
     var now = 100L
     var zoom = 0f
