@@ -8,6 +8,11 @@
 package app.infinity.mpvz.ui.player.controls.components.sheets
 
 import app.infinity.mpvz.ui.player.PlaybackSession
+import app.infinity.mpvz.ui.player.readyForCrop
+import androidx.compose.runtime.collectAsState as composeCollectAsState
+import androidx.compose.runtime.mutableStateOf
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
@@ -64,14 +69,24 @@ fun VideoZoomSheet(
   val playerPreferences = koinInject<PlayerPreferences>()
   val defaultZoom by playerPreferences.defaultVideoZoom.collectAsState()
   val panAndZoomEnabled by playerPreferences.panAndZoomEnabled.collectAsState()
-  var zoom by remember(videoZoom, nativeActive) { mutableFloatStateOf(videoZoom) }
+  val session by PlaybackSession.state.composeCollectAsState()
+  val generation = if (nativeActive) null else session.generation
+  val ready = nativeActive || session.readyForCrop
+  var zoom by remember(videoZoom, generation) { mutableFloatStateOf(videoZoom) }
+  var initialized by remember(generation, ready) { mutableStateOf(nativeActive) }
 
-  // Opening the sheet must not turn the renderer's temporary Fit into a manual edit.
-  LaunchedEffect(nativeActive) {
-    if (!nativeActive) {
-      PlaybackSession.getPropertyDoubleNow("video-zoom")?.takeIf { it.isFinite() }?.let { zoom = it.toFloat() }
+  // Never apply an edit based on stale UI state. If the native lock is busy,
+  // wait for it off Main and discard the result on a session or zoom change.
+  LaunchedEffect(generation, ready, videoZoom) {
+    if (initialized || !ready || nativeActive) return@LaunchedEffect
+    val live = PlaybackSession.getPropertyDoubleNow("video-zoom")
+      ?: withContext(Dispatchers.IO) { PlaybackSession.getPropertyDouble("video-zoom") }
+    if (live != null && live.isFinite() && PlaybackSession.state.value.generation == generation) {
+      zoom = live.toFloat()
+      initialized = true
     }
   }
+  val canEditZoom = zoomControlEnabled && initialized
 
   PlayerSheet(onDismissRequest = onDismissRequest) {
     ZoomVideoSheet(
@@ -79,16 +94,16 @@ fun VideoZoomSheet(
       defaultZoom = defaultZoom,
       panAndZoomEnabled = panAndZoomEnabled,
       onZoomChange = { newZoom ->
-        if (zoomControlEnabled) {
+        if (canEditZoom) {
           zoom = newZoom
           onSetVideoZoom(newZoom)
         }
       },
       onSetAsDefault = {
-        if (zoomControlEnabled) playerPreferences.defaultVideoZoom.set(zoom)
+        if (canEditZoom) playerPreferences.defaultVideoZoom.set(zoom)
       },
       onReset = {
-        if (zoomControlEnabled) {
+        if (canEditZoom) {
           zoom = 0f
           onSetVideoZoom(0f)
           playerPreferences.defaultVideoZoom.set(0f)
@@ -101,7 +116,7 @@ fun VideoZoomSheet(
           onResetVideoPan()
         }
       },
-      zoomControlEnabled = zoomControlEnabled,
+      zoomControlEnabled = canEditZoom,
       panControlEnabled = panControlEnabled,
       modifier = modifier,
     )

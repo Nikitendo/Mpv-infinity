@@ -192,9 +192,16 @@ internal data class MpvRestartFraming(
   val manualZoom: Float?,
   val panX: Float,
   val panY: Float,
+  val panRevision: Long = revision,
 ) {
   fun resolve(current: MpvRestartFraming, cropActive: Boolean): MpvRestartFraming {
-    val latest = if (revision == current.revision) this else current
+    val latest = when {
+      revision != current.revision -> current
+      panRevision != current.panRevision -> copy(
+        panX = current.panX, panY = current.panY, panRevision = current.panRevision,
+      )
+      else -> this
+    }
     return if (cropActive) latest else latest.copy(
       visibleZoom = latest.manualZoom ?: latest.visibleZoom,
       manualZoom = null,

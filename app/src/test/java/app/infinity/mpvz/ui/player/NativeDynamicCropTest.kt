@@ -104,6 +104,14 @@ class NativeDynamicCropTest {
     assertEquals(reset, pinch.resolve(reset, cropActive = false))
   }
 
+  @Test fun panOnlyResetKeepsCapturedRendererZoomEvenWhenTheScreenStartedAtFit() {
+    val saved = MpvRestartFraming(1, 0.75f, null, 12f, 20f, panRevision = 4)
+    val centered = MpvRestartFraming(1, 0f, null, 0f, 0f, panRevision = 5)
+    assertEquals(centered.copy(visibleZoom = 0.75f), saved.resolve(centered, cropActive = false))
+    val edited = centered.copy(revision = 2, visibleZoom = 0.4f)
+    assertEquals(edited, saved.resolve(edited, cropActive = false))
+  }
+
   @Test fun pausedZoomResetToleratesBusyCopiesAndTwoInconclusiveReads() = kotlinx.coroutines.runBlocking {
     for (first in 0..7) for (second in first + 1..8) {
       tracker.reset()

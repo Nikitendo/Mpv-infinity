@@ -1058,16 +1058,17 @@ class PlayerActivity :
                   savedTransform.resolve(viewModel.currentMpvFraming(), viewModel.dynamicCropApplies())
                 }
                 mpvInterpolationNativeWork.execute {
-                  if (stillCurrent()) {
+                  runIfActivePlaybackOwner {
+                    if (!stillCurrent()) return@runIfActivePlaybackOwner
                     state.doubleProperties.forEach { (key, value) ->
-                      if (key != "video-zoom") {
-                        PlaybackSession.setPropertyDouble(key, value)
-                      } else {
-                        runIfActivePlaybackOwner {
-                          if (stillCurrent() && replay.revision == viewModel.zoomRevision) {
-                            PlaybackSession.setPropertyDouble(key, replay.visibleZoom.toDouble())
-                          }
+                      when (key) {
+                        "video-zoom" -> if (replay.revision == viewModel.zoomRevision) {
+                          PlaybackSession.setPropertyDouble(key, replay.visibleZoom.toDouble())
                         }
+                        "video-pan-x", "video-pan-y" -> if (savedTransform.panRevision == viewModel.panRevision) {
+                          PlaybackSession.setPropertyDouble(key, value)
+                        }
+                        else -> PlaybackSession.setPropertyDouble(key, value)
                       }
                     }
                     state.stringProperties.forEach { (key, value) ->
@@ -7704,6 +7705,10 @@ class PlayerActivity :
       }
     val loadedFileName = fileName
     val loadedMediaIdentifier = mediaIdentifier
+    // A notification can attach to a replacement core before FILE_LOADED.
+    // Preserve its live handoff while still restoring tracks and position.
+    val keepSessionFraming = mpvInterpolationReloadGeneration != loadGeneration &&
+      viewModel.adoptMpvCropZoom(loadGeneration, loadedMediaIdentifier)
     val loadedLegacyIdentifier = legacyMediaIdentifier
     val loadedIntent = Intent(intent)
     val loadedPlaylistIndex = playlistIndex
@@ -7737,6 +7742,7 @@ class PlayerActivity :
               loadVideoPlaybackState(
                 identifier = loadedMediaIdentifier,
                 legacyIdentifier = loadedLegacyIdentifier,
+                keepSessionFraming = keepSessionFraming,
                 loadGeneration = loadGeneration,
                 positionRestoreOverride = positionRestoreOverride,
                 initialPositionApplied = initialPositionApplied,
@@ -7762,7 +7768,7 @@ class PlayerActivity :
           }
 
           // Apply default zoom only if there's no saved state
-          if (!audioPlayback && !hasState) {
+          if (!audioPlayback && !hasState && !keepSessionFraming) {
             withContext(Dispatchers.Main) {
               if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return@withContext
               viewModel.restoreVideoZoom(playerPreferences.defaultVideoZoom.get())
@@ -8907,6 +8913,7 @@ class PlayerActivity :
   private suspend fun loadVideoPlaybackState(
     identifier: String,
     legacyIdentifier: String?,
+    keepSessionFraming: Boolean,
     loadGeneration: Long,
     positionRestoreOverride: PlaybackPositionRestoreOverride?,
     initialPositionApplied: Boolean,
@@ -8937,6 +8944,7 @@ class PlayerActivity :
 
       withContext(Dispatchers.Main.immediate) {
         if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return@withContext
+        if (keepSessionFraming) return@withContext
         if (state != null) viewModel.restoreVideoZoom(state.videoZoom)
         restorePerVideoAspectIfCurrent(
           hasSavedState = state != null,

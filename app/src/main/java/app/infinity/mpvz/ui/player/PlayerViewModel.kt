@@ -2264,6 +2264,8 @@ class PlayerViewModel(
   // Main-thread saves and renderer restarts may span several user gestures or toggles.
   @Volatile internal var zoomRevision = 0L
     private set
+  @Volatile internal var panRevision = 0L
+    private set
 
   val videoAspect: StateFlow<VideoAspect> = _videoAspect.asStateFlow()
 
@@ -3082,12 +3084,14 @@ class PlayerViewModel(
 
   // A fresh Activity can join a running session without loading the file again.
   // A replacement core may be READY before the outgoing screen replayed zoom.
-  internal fun adoptMpvCropZoom(generation: Long, mediaId: String) {
-    if (isNativeEngineActive() || !dynamicCropApplies()) return
+  internal fun adoptMpvCropZoom(generation: Long, mediaId: String): Boolean {
+    if (isNativeEngineActive() || !dynamicCropApplies()) return false
     val saved = PlaybackStateSaveCoordinator.activeCropZoom(PlaybackSession.state.value, generation, mediaId)
-    manualCropZoom = saved?.zoom
-    savedManualAspect = saved?.manualAspect
-    if (saved != null) applyVideoZoom(saved.visibleZoom)
+      ?: return false
+    manualCropZoom = saved.zoom
+    savedManualAspect = saved.manualAspect
+    applyVideoZoom(saved.visibleZoom)
+    return true
   }
 
   internal fun onMpvReloadReady() {
@@ -7431,7 +7435,7 @@ class PlayerViewModel(
   }
 
   internal fun currentMpvFraming() = MpvRestartFraming(
-    zoomRevision, _videoZoom.value, manualCropZoom, _videoPanX.value, _videoPanY.value,
+    zoomRevision, _videoZoom.value, manualCropZoom, _videoPanX.value, _videoPanY.value, panRevision,
   )
 
   internal fun restoreMpvFraming(captured: MpvRestartFraming) {
@@ -7441,7 +7445,8 @@ class PlayerViewModel(
     _videoPanY.value = framing.panY
     applyVideoZoom(framing.visibleZoom)
     // If the user centered the image during restart, discard the captured native pan.
-    if (framing.revision != captured.revision && framing.panX == 0f && framing.panY == 0f) {
+    val changed = framing.revision != captured.revision || framing.panRevision != captured.panRevision
+    if (changed && framing.panX == 0f && framing.panY == 0f) {
       applyMpvNormalizedPan(0f, 0f, framing.visibleZoom)
     }
   }
@@ -7476,7 +7481,7 @@ class PlayerViewModel(
     x: Float,
     y: Float,
   ) {
-    zoomRevision++
+    panRevision++
     val attachedHost = hostOrNull
     if (attachedHost?.isNativeEngineActive() == true) {
       _videoPanX.value = x
@@ -7494,6 +7499,7 @@ class PlayerViewModel(
   ) {
     val clampedZoom = zoom.coerceIn(VideoZoomPanMath.MIN_ZOOM, VideoZoomPanMath.MAX_ZOOM)
     zoomRevision++
+    panRevision++
     if (dynamicCropApplies()) rememberCropZoom(clampedZoom, clampedZoom)
     val attachedHost = hostOrNull
     if (attachedHost?.isNativeEngineActive() == true) {
