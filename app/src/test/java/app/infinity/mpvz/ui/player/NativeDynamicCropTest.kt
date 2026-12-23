@@ -47,10 +47,33 @@ class NativeDynamicCropTest {
     assertNull(detector.measure(frame { x, y -> y in 218..226 && x in 24..55 }))
   }
 
-  @Test fun mpvFramingNeverTurnsOffProportionalRendering() {
+  private val src by lazy {
     val root = generateSequence(File(requireNotNull(System.getProperty("user.dir")))) { it.parentFile }
       .first { File(it, "app/src/main/java/app/infinity/mpvz").isDirectory }
-    val src = File(root, "app/src/main/java/app/infinity/mpvz/ui/player")
+    File(root, "app/src/main/java/app/infinity/mpvz/ui/player")
+  }
+
+  @Test fun nativeCanOpenAspectControlsEvenWhenMpvOwnsGeometry() {
+    val button = File(src, "controls/PlayerControlsShared.kt").readText()
+      .substringAfter("PlayerButton.ASPECT_RATIO ->").substringBefore("ControlsButton(")
+    assertTrue(button.contains("!viewModel.isNativeEngineActive()"))
+    val sheets = File(src, "controls/PlayerSheets.kt").readText()
+    val guard = sheets.substringBefore("MpvConfigOwnedSheet(onDismissRequest)")
+    assertTrue(guard.contains("Sheets.AspectRatios -> if (nativeActive) null"))
+    assertTrue(sheets.contains(
+      "dynamicAllowed = nativeActive || !isAnyMpvOptionOwnedByConfig(MpvConfigControlledFeatures.DYNAMIC_CROP)",
+    ))
+  }
+
+  @Test fun staleCopySchedulesAnotherReadBeforeProcessingAnyEvidence() {
+    val finish = File(src, "SurfaceCropController.kt").readText()
+      .substringAfter("fun finish(").substringBefore("tracker.observe(result)")
+    val stale = finish.substringAfter("pending = false", "").substringAfter("epoch != sampleEpoch", "")
+      .substringBefore("} else")
+    assertTrue(stale.substringAfter("nextSample = 0L", "").contains("sample()"))
+  }
+
+  @Test fun mpvFramingNeverTurnsOffProportionalRendering() {
     val vm = File(src, "PlayerViewModel.kt").readText()
     val sync = vm.substringAfter("private fun syncDynamicCrop()").substringBefore("fun setAutoCropBlackBars(")
     assertFalse(vm.contains("""setPropertyBoolean("keepaspect", false)"""))
@@ -59,8 +82,10 @@ class NativeDynamicCropTest {
     assertTrue(sync.contains("setMpvAspectPanscanIfChanged(0.0)"))
     assertTrue(sync.contains("setMpvAspectOverrideIfChanged(null)"))
     val layout = File(src, "StretchAwarePlayerLayout.kt").readText()
-    assertTrue(layout.substringBefore("PlaybackSession.setPropertyDouble(")
-      .contains("if (playerPreferences.dynamicCrop.get()) return@post"))
+    val guards = layout.substringBefore("PlaybackSession.setPropertyDouble(")
+    assertTrue(guards.contains("playerPreferences.dynamicCrop.get() &&"))
+    assertTrue(guards.contains("!MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.DYNAMIC_CROP)"))
+    assertTrue(guards.contains("MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.VIDEO_ASPECT)"))
     val activity = File(src, "PlayerActivity.kt").readText()
     assertTrue(activity.contains("binding.player.scaleX = scale"))
     assertTrue(activity.contains("binding.player.scaleY = scale"))

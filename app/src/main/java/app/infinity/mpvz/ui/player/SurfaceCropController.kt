@@ -165,9 +165,13 @@ internal class SurfaceCropController(
       fun finish(result: LetterboxDetector.Evidence?, failed: Boolean = false) {
         main.post {
           pending = false
-          if (token != generation || w != pictureWidth(output) || h != output.height || maxWidth != target.width) {
+          if (token != generation || epoch != sampleEpoch ||
+            w != pictureWidth(output) || h != output.height || maxWidth != target.width
+          ) {
+            // A paused seek may have delivered its only frame while this copy was pending.
+            nextSample = 0L
             sample()
-          } else if (epoch == sampleEpoch) {
+          } else {
             // Failed reads cannot prove that the bars disappeared. Retry quickly
             // after a transient miss, backing off on unsupported output surfaces.
             if (failed) {

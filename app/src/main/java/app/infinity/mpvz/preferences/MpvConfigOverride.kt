@@ -92,6 +92,11 @@ enum class MpvConfigOverride(
     preferenceKey = "video_geometry",
     optionNames =
       setOf(
+        "keepaspect",
+        "video-unscaled",
+        "video-crop",
+        "video-align-x",
+        "video-align-y",
         "video-zoom",
         "video-pan-x",
         "video-pan-y",

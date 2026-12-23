@@ -51,6 +51,7 @@ import app.infinity.mpvz.ui.player.controls.components.sheets.SubtitlesSheet
 import app.infinity.mpvz.ui.player.controls.components.sheets.VideoZoomSheet
 import app.infinity.mpvz.ui.player.controls.components.sheets.VideoQualitySheet
 import app.infinity.mpvz.ui.player.controls.components.sheets.VisualizerStyleSheet
+import app.infinity.mpvz.ui.utils.isAnyMpvOptionOwnedByConfig
 import dev.vivvvek.seeker.Segment
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.toImmutableList
@@ -104,12 +105,13 @@ fun PlayerSheets(
   val storedConfigOverrides by advancedPreferences.mpvConfOverrides.collectAsState()
   val configOwnedOptions =
     remember(storedConfigOverrides) { MpvConfigOverride.resolveOptionNames(storedConfigOverrides) }
+  val nativeActive = activeEngine == PlaybackEngineMode.NATIVE
   val fullyOwnedOptions =
     when (sheetShown) {
       Sheets.Decoders -> MpvConfigControlledFeatures.HARDWARE_DECODER
       Sheets.AmbientConfig -> MpvConfigControlledFeatures.AMBIENT
       Sheets.Equalizer -> setOf("af")
-      Sheets.AspectRatios -> MpvConfigControlledFeatures.VIDEO_ASPECT
+      Sheets.AspectRatios -> if (nativeActive) null else MpvConfigControlledFeatures.VIDEO_ASPECT
       else -> null
     }
   if (fullyOwnedOptions?.any(configOwnedOptions::contains) == true) {
@@ -459,7 +461,6 @@ fun PlayerSheets(
       val playerPreferences = koinInject<app.infinity.mpvz.preferences.PlayerPreferences>()
       val customRatiosSet by playerPreferences.customAspectRatios.collectAsState()
       val dynamicCrop by playerPreferences.dynamicCrop.collectAsState()
-      val nativeActive = viewModel.isNativeEngineActive()
       val autoCropEnabled by playerPreferences.autoCropBlackBars.collectAsState()
       val currentRatio by viewModel.currentAspectRatio.composeCollectAsState()
       val autoCropState by viewModel.autoCropState.composeCollectAsState()
@@ -481,7 +482,7 @@ fun PlayerSheets(
         currentRatio = currentRatio,
         customRatios = customRatios,
         dynamicCrop = dynamicCrop,
-        dynamicAllowed = nativeActive || MpvConfigControlledFeatures.DYNAMIC_CROP.none(configOwnedOptions::contains),
+        dynamicAllowed = nativeActive || !isAnyMpvOptionOwnedByConfig(MpvConfigControlledFeatures.DYNAMIC_CROP),
         onDynamicCropChanged = viewModel::setDynamicCrop,
         nativeActive = nativeActive,
         autoCropEnabled = autoCropEnabled,

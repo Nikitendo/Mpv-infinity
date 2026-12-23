@@ -9,6 +9,8 @@ package app.infinity.mpvz.ui.player
 import android.content.Context
 import android.util.AttributeSet
 import androidx.constraintlayout.widget.ConstraintLayout
+import app.infinity.mpvz.preferences.MpvConfigControlledFeatures
+import app.infinity.mpvz.preferences.MpvConfigOverridePolicy
 import app.infinity.mpvz.preferences.PlayerPreferences
 import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
@@ -42,7 +44,10 @@ class StretchAwarePlayerLayout @JvmOverloads constructor(
     post {
       if (!PlaybackSession.isInitialized) return@post
       // The persisted Stretch choice is dormant while dynamic crop owns the viewport.
-      if (playerPreferences.dynamicCrop.get()) return@post
+      if (MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.VIDEO_ASPECT)) return@post
+      if (playerPreferences.dynamicCrop.get() &&
+        !MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.DYNAMIC_CROP)
+      ) return@post
       if (playerPreferences.rememberVideoAspectPerVideo.get()) return@post
       if (playerPreferences.lastCustomAspectRatio.get() > 0f) return@post
       if (playerPreferences.lastVideoAspect.get() != VideoAspect.Stretch) return@post
