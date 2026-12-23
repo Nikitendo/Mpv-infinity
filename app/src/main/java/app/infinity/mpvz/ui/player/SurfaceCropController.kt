@@ -14,6 +14,52 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.ui.PlayerView
 
+// time-pos notifications can coalesce while the main thread is busy, especially at 4x.
+internal fun cropClockJump(deltaSeconds: Double, elapsedMs: Long, speed: Double?, paused: Boolean): Boolean {
+  val rate = speed?.takeIf { it.isFinite() && it > 0.0 } ?: 1.0
+  val expected = if (paused) 0.0 else elapsedMs.coerceAtLeast(0L) * rate / 1000.0
+  return deltaSeconds < -0.1 || deltaSeconds > expected + 0.5
+}
+
+/** Main-thread timing of surface reads. A retry never schedules a second retry. */
+internal class CropReadSchedule(
+  private val eligible: () -> Boolean,
+  private val postAt: (Long, () -> Unit) -> Unit,
+  private val retry: () -> Unit,
+) {
+  private var deadline = 0L
+  private var failures = 0
+  private var revision = 0L
+
+  fun reset() {
+    revision++
+    deadline = 0L
+    failures = 0
+  }
+
+  fun ready(now: Long) = now >= deadline && eligible()
+
+  fun started(now: Long) {
+    revision++
+    deadline = now + 25L
+  }
+
+  fun succeeded() {
+    failures = 0
+  }
+
+  fun failed(now: Long, allowRetry: Boolean) {
+    deadline = now + (64L shl failures).coerceAtMost(1000L)
+    failures = (failures + 1).coerceAtMost(4)
+    if (!allowRetry) return
+    val token = revision
+    postAt(deadline) {
+      // Both a seek and a detach reset this schedule. A normal read can also win the race.
+      if (revision == token && eligible()) retry()
+    }
+  }
+}
+
 /**
  * No frame goes through this object on the way to the display. PixelCopy reads a
  * downscaled sample of the most recently queued buffer. Only the Android surface's
@@ -22,6 +68,7 @@ import androidx.media3.ui.PlayerView
 @UnstableApi
 internal class SurfaceCropController(
   private val player: ExoPlayer? = null,
+  private val eligible: () -> Boolean = { true },
   private val applyScale: (Float) -> Unit,
 ) {
   private val main = Handler(Looper.getMainLooper())
@@ -33,7 +80,11 @@ internal class SurfaceCropController(
   private val detector = LetterboxDetector()
   private val tracker = LetterboxTracker()
   private var sampleEpoch = 0L
-  private var copyFailures = 0
+  private val reads = CropReadSchedule(
+    eligible,
+    postAt = { deadline, retry -> main.postAtTime({ retry() }, deadline) },
+    retry = { requestSample(allowRetry = false) },
+  )
   private val pixels by lazy { IntArray(LetterboxDetector.WIDTH * LetterboxDetector.HEIGHT) }
   private val bitmap by lazy {
     Bitmap.createBitmap(LetterboxDetector.WIDTH, LetterboxDetector.HEIGHT, Bitmap.Config.ARGB_8888)
@@ -46,7 +97,6 @@ internal class SurfaceCropController(
   private var listener: VideoFrameMetadataListener? = null
   private var generation = 0L
   private var pending = false
-  private var nextSample = 0L
   private var scale = 1f
   private var released = false
   private val layout = View.OnLayoutChangeListener { _, l, t, r, b, oldL, oldT, oldR, oldB ->
@@ -81,8 +131,7 @@ internal class SurfaceCropController(
 
   fun onSeek() {
     sampleEpoch++
-    nextSample = 0L
-    copyFailures = 0
+    reads.reset()
     tracker.interrupt()
   }
 
@@ -145,7 +194,7 @@ internal class SurfaceCropController(
     val target = view ?: return
     val output = surface ?: return
     val now = SystemClock.uptimeMillis()
-    if (pending || now < nextSample || !output.isShown) return
+    if (pending || !reads.ready(now) || !output.isShown) return
     val w = pictureWidth(output)
     val h = output.height
     val maxWidth = target.width
@@ -164,7 +213,7 @@ internal class SurfaceCropController(
     val token = generation
     val epoch = sampleEpoch
     pending = true
-    nextSample = now + 25L
+    reads.started(now)
     worker.post {
       fun finish(result: LetterboxDetector.Evidence?, failed: Boolean = false) {
         main.post {
@@ -173,27 +222,11 @@ internal class SurfaceCropController(
             w != pictureWidth(output) || h != output.height || maxWidth != target.width
           ) {
             // A paused seek may have delivered its only frame while this copy was pending.
-            nextSample = 0L
+            reads.reset()
             sample()
-          } else {
-            // Failed reads cannot prove that the bars disappeared. Retry quickly
-            // after a transient miss, backing off on unsupported output surfaces.
-            if (failed) {
-              val deadline = SystemClock.uptimeMillis() + (64L shl copyFailures).coerceAtMost(1000L)
-              nextSample = deadline
-              copyFailures = (copyFailures + 1).coerceAtMost(4)
-              // A paused frame has no next presentation. Retry it once unless a newer
-              // request, seek or surface has superseded this read.
-              if (allowRetry) {
-                main.postAtTime({
-                  if (token == generation && epoch == sampleEpoch && nextSample == deadline) {
-                    requestSample(allowRetry = false)
-                  }
-                }, deadline)
-              }
-            } else {
-              copyFailures = 0
-            }
+          } else if (eligible()) {
+            // A pinch may also have started while PixelCopy was in flight.
+            if (failed) reads.failed(SystemClock.uptimeMillis(), allowRetry) else reads.succeeded()
             tracker.observe(result)
             resize()
           }

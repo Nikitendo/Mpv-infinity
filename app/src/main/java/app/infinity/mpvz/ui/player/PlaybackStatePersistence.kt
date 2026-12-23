@@ -30,7 +30,8 @@ internal data class PlaybackStateSnapshot(
   val currentPosition: Int,
   val duration: Int,
   val playbackSpeed: Double,
-  val videoZoom: Float,
+  /** Null when the renderer is temporarily at Fit and the manual zoom is unavailable. */
+  val videoZoom: Float?,
   val videoAspect: String,
   val customAspectRatio: Float,
   val sid: Int,
@@ -118,7 +119,8 @@ internal object PlaybackStatePersistence {
       mediaTitle = snapshot.mediaIdentifier,
       lastPosition = lastPosition,
       playbackSpeed = if (snapshot.playbackSettingsAreKnown) snapshot.playbackSpeed else oldState?.playbackSpeed ?: snapshot.playbackSpeed,
-      videoZoom = if (snapshot.playbackSettingsAreKnown) snapshot.videoZoom else oldState?.videoZoom ?: snapshot.videoZoom,
+      videoZoom = snapshot.videoZoom?.takeIf { snapshot.playbackSettingsAreKnown }
+        ?: oldState?.videoZoom ?: snapshot.videoZoom ?: 0f,
       videoAspect = if (snapshot.videoPresentationIsKnown) snapshot.videoAspect else oldState?.videoAspect ?: snapshot.videoAspect,
       customAspectRatio = if (snapshot.videoPresentationIsKnown) snapshot.customAspectRatio else oldState?.customAspectRatio ?: snapshot.customAspectRatio,
       sid = if (snapshot.mpvSettingsAreKnown) snapshot.sid else oldState?.sid ?: snapshot.sid,

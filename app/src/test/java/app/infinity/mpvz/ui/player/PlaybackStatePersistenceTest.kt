@@ -14,6 +14,18 @@ import org.junit.Test
 
 class PlaybackStatePersistenceTest {
   @Test
+  fun temporaryCropZoomPreservesManualZoomWithoutSuppressingSpeedOrAnExplicitReset() {
+    val old = entity(lastPosition = 600).copy(videoZoom = 0.45f)
+    val temporary = snapshot(currentPosition = 90, duration = 1200, playbackSpeed = 1.25).copy(videoZoom = null)
+    val saved = PlaybackStatePersistence.buildEntity(old, temporary, true, 80)
+    assertEquals(0.45f, saved.videoZoom, 0f)
+    assertEquals(1.25, saved.playbackSpeed, 0.0)
+    val reset = PlaybackStatePersistence.buildEntity(saved, temporary.copy(videoZoom = 0f), true, 80)
+    assertEquals(0f, reset.videoZoom, 0f)
+    assertEquals(0f, PlaybackStatePersistence.buildEntity(null, temporary, true, 80).videoZoom, 0f)
+  }
+
+  @Test
   fun unavailableRendererDoesNotResetSharedSpeedOrZoom() {
     val saved = entity(lastPosition = 600).copy(playbackSpeed = 1.5, videoZoom = 0.4f)
     val unavailable = snapshot(currentPosition = 0, duration = 0, positionIsKnown = false)

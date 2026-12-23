@@ -110,47 +110,53 @@ internal class DynamicCropRenderer(context: Context) {
     GL.glEnableVertexAttribArray(0)
     GL.glVertexAttribPointer(0, 2, GL.GL_FLOAT, false, 0, 0)
     val dither = GL.glIsEnabled(GL.GL_DITHER)
-    if (analyze && dither) GL.glDisable(GL.GL_DITHER)
-    for (i in (if (analyze) 0 else 2)..2) {
-      val framebuffer = when (i) {
-        0 -> fbo[0]
-        1 -> fbo[next]
-        else -> 0
+    try {
+      if (analyze && dither) GL.glDisable(GL.GL_DITHER)
+      for (i in (if (analyze) 0 else 2)..2) {
+        val framebuffer = when (i) {
+          0 -> fbo[0]
+          1 -> fbo[next]
+          else -> 0
+        }
+        GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, framebuffer)
+        GL.glActiveTexture(GL.GL_TEXTURE0)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, if (i == 1) tex[previous] else image)
+        GL.glActiveTexture(GL.GL_TEXTURE1)
+        GL.glBindTexture(GL.GL_TEXTURE_2D, when (i) {
+          0 -> 0
+          1 -> tex[0]
+          else -> tex[if (analyze) next else previous]
+        })
+        GL.glUseProgram(programs[i])
+        when (i) {
+          0 -> GL.glViewport(0, 0, 1, 512)
+          1 -> {
+            GL.glViewport(0, 0, 2, 1)
+            GL.glUniform1f(historyLocation, if (hasHistory) 1f else 0f)
+          }
+          else -> {
+            if (analyze && dither) GL.glEnable(GL.GL_DITHER)
+            GL.glViewport(0, 0, width, height)
+            GL.glUniform2f(sourceLocation, ratio, 1f)
+            GL.glUniform2f(targetLocation, width.toFloat(), height.toFloat())
+          }
+        }
+        GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
       }
-      GL.glBindFramebuffer(GL.GL_FRAMEBUFFER, framebuffer)
+      if (analyze) previous = next
+      lastPts = pts
+      lastRatio = ratio
+      lastStream = stream
+      lastRevision = revision
+    } catch (e: Exception) {
+      if (analyze && dither) GL.glEnable(GL.GL_DITHER)
+      throw e
+    } finally {
+      GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
       GL.glActiveTexture(GL.GL_TEXTURE0)
-      GL.glBindTexture(GL.GL_TEXTURE_2D, if (i == 1) tex[previous] else image)
-      GL.glActiveTexture(GL.GL_TEXTURE1)
-      GL.glBindTexture(GL.GL_TEXTURE_2D, when (i) {
-        0 -> 0
-        1 -> tex[0]
-        else -> tex[if (analyze) next else previous]
-      })
-      GL.glUseProgram(programs[i])
-      when (i) {
-        0 -> GL.glViewport(0, 0, 1, 512)
-        1 -> {
-          GL.glViewport(0, 0, 2, 1)
-          GL.glUniform1f(historyLocation, if (hasHistory) 1f else 0f)
-        }
-        else -> {
-          if (analyze && dither) GL.glEnable(GL.GL_DITHER)
-          GL.glViewport(0, 0, width, height)
-          GL.glUniform2f(sourceLocation, ratio, 1f)
-          GL.glUniform2f(targetLocation, width.toFloat(), height.toFloat())
-        }
-      }
-      GL.glDrawArrays(GL.GL_TRIANGLES, 0, 3)
+      GL.glDisableVertexAttribArray(0)
+      GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
     }
-    if (analyze) previous = next
-    lastPts = pts
-    lastRatio = ratio
-    lastStream = stream
-    lastRevision = revision
-    GL.glBindTexture(GL.GL_TEXTURE_2D, 0)
-    GL.glActiveTexture(GL.GL_TEXTURE0)
-    GL.glDisableVertexAttribArray(0)
-    GL.glBindBuffer(GL.GL_ARRAY_BUFFER, 0)
   }
 
   fun release() {
@@ -159,4 +165,39 @@ internal class DynamicCropRenderer(context: Context) {
     GL.glDeleteBuffers(1, quad, 0)
     programs.filter { it != 0 }.forEach { GL.glDeleteProgram(it) }
   }
+}
+
+// Only command errors leave GL state defined. Never retry out-of-memory, context loss
+// or an unknown error as a crop failure.
+internal fun recoverableCropError(error: Int): Boolean = when (error) {
+  GL.GL_INVALID_ENUM, GL.GL_INVALID_VALUE, GL.GL_INVALID_OPERATION, GL.GL_INVALID_FRAMEBUFFER_OPERATION -> true
+  else -> false
+}
+
+internal inline fun drawWithCropFallback(
+  enabled: Boolean,
+  readError: () -> Int,
+  drawCrop: () -> Unit,
+  disableCrop: (Int, Exception?) -> Unit,
+  drawFrame: () -> Unit,
+): Int {
+  if (enabled) {
+    // Errors already present belong to the shared presentation path.
+    val before = readError()
+    if (before != GL.GL_NO_ERROR) return before
+    val failure = try {
+      drawCrop()
+      null
+    } catch (e: Exception) {
+      e
+    }
+    val error = readError()
+    if (error == GL.GL_NO_ERROR && failure == null) return GL.GL_NO_ERROR
+    if (error != GL.GL_NO_ERROR && !recoverableCropError(error)) return error
+    disableCrop(error, failure)
+    val cleanup = readError()
+    if (cleanup != GL.GL_NO_ERROR) return cleanup
+  }
+  drawFrame()
+  return readError()
 }

@@ -53,6 +53,8 @@ import app.infinity.mpvz.preferences.AdvancedPreferences
 import app.infinity.mpvz.preferences.AudioPreferences
 import app.infinity.mpvz.preferences.BrowserPreferences
 import app.infinity.mpvz.preferences.GesturePreferences
+import app.infinity.mpvz.preferences.MpvConfigControlledFeatures
+import app.infinity.mpvz.preferences.MpvConfigOverridePolicy
 import app.infinity.mpvz.preferences.PlayerPreferences
 import app.infinity.mpvz.repository.MediaFileRepository
 import app.infinity.mpvz.ui.icons.Icons
@@ -3521,7 +3523,10 @@ class MediaPlaybackService :
       playbackSettingsAreKnown = speed != null && zoom != null,
       videoPresentationIsKnown = false,
       playbackSpeed = speed ?: oldState?.playbackSpeed ?: DEFAULT_PLAYBACK_STATE_SPEED,
-      videoZoom = zoom?.toFloat() ?: oldState?.videoZoom ?: 0f,
+      // The service only sees the renderer zoom, not the Activity's saved pre-crop zoom.
+      videoZoom = if (playerPreferences.dynamicCrop.get() &&
+        !MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.DYNAMIC_CROP)
+      ) null else zoom?.toFloat() ?: oldState?.videoZoom ?: 0f,
       videoAspect = oldState?.videoAspect ?: "Fit",
       customAspectRatio = oldState?.customAspectRatio ?: -1f,
       sid = sid ?: oldState?.sid ?: -1,

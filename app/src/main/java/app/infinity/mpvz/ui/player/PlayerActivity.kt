@@ -902,6 +902,7 @@ class PlayerActivity :
         val queueItemBefore = queueBefore.currentItem?.stableId
         val loopState = viewModel.abLoopState.value
         val savedFraming = viewModel.aspectForPersistence()
+        val savedZoom = viewModel.manualCropZoom ?: viewModel.videoZoom.value
         val aspect = viewModel.videoAspect.value
         val customAspect = PlaybackSession.getPropertyDouble("video-aspect-override")
           ?.toFloat()?.takeIf { it > 0f } ?: 0f
@@ -1063,7 +1064,8 @@ class PlayerActivity :
                   val customAspectToRestore =
                     if (useCapturedAspect) customAspect else viewModel.currentAspectRatio.value.toFloat()
                   if (viewModel.dynamicCropApplies()) {
-                    viewModel.resetVideoZoom()
+                    viewModel.restoreVideoZoom(viewModel.manualCropZoom ?: savedZoom)
+                    viewModel.resetVideoPan()
                     val framing = if (useCapturedAspect) savedFraming else viewModel.aspectForPersistence()
                     viewModel.restoreVideoAspect(framing.first, framing.second, showUpdate = false)
                   } else {
@@ -3333,7 +3335,9 @@ class PlayerActivity :
 
   private fun observeMpvFraming() {
     lifecycleScope.launch {
-      val crop = SurfaceCropController { mpvCropScale.value = it }
+      val crop = SurfaceCropController(
+        eligible = { viewModel.videoZoom.value == 0f && viewModel.mpvDynamicCrop.value && !isNativeEngineActive() },
+      ) { mpvCropScale.value = it }
       try {
         repeatOnLifecycle(Lifecycle.State.STARTED) {
           combine(
@@ -3351,13 +3355,18 @@ class PlayerActivity :
             if (target == null || isNativeEngineActive()) return@collectLatest
             crop.attachMpv(binding.player, target.second)
             var lastTime: Double? = null
+            var lastUpdate = 0L
+            val speed = PlaybackSession.propDouble["speed"]
+            val paused = PlaybackSession.propBoolean["pause"]
             try {
               // Consume the existing playback clock. No property polling or recurring
               // capture timer while paused. Never use a zoomed mpv buffer as evidence.
               PlaybackSession.propDouble["time-pos"].collect { seconds ->
                 if (seconds == null || !seconds.isFinite() || viewModel.videoZoom.value != 0f) return@collect
                 val delta = seconds - (lastTime ?: seconds)
-                if (delta < -0.1 || delta > 0.5) crop.onSeek()
+                val now = android.os.SystemClock.uptimeMillis()
+                if (cropClockJump(delta, now - lastUpdate, speed.value, paused.value == true)) crop.onSeek()
+                lastUpdate = now
                 lastTime = seconds
                 crop.sample()
               }
@@ -7716,9 +7725,7 @@ class PlayerActivity :
           if (!audioPlayback && !hasState) {
             withContext(Dispatchers.Main) {
               if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return@withContext
-              val zoomPreference = if (viewModel.dynamicCropApplies()) 0f else playerPreferences.defaultVideoZoom.get()
-              PlaybackSession.setPropertyDouble("video-zoom", zoomPreference.toDouble())
-              viewModel.setVideoZoom(zoomPreference)
+              viewModel.restoreVideoZoom(playerPreferences.defaultVideoZoom.get())
             }
           }
         }
@@ -8251,7 +8258,8 @@ class PlayerActivity :
       val expectedIsAudioPlayback = isAudioPlaybackState(expectedSaveId)
       val expectedFallbackPosition = viewModel.pos ?: 0
       val expectedFallbackDuration = viewModel.duration ?: 0
-      val expectedVideoZoom = viewModel.videoZoom.value
+      val cropActive = viewModel.dynamicCropApplies()
+      val expectedVideoZoom = if (cropActive) viewModel.manualCropZoom else viewModel.videoZoom.value
       val (expectedVideoAspect, expectedCustomAspectRatio) = viewModel.aspectForPersistence()
       val expectedSubtitleState = viewModel.snapshotExternalSubtitleState() ?: return
       val pendingTracksValid =
@@ -8278,6 +8286,7 @@ class PlayerActivity :
               isAudioPlayback = expectedIsAudioPlayback,
               fallbackPosition = expectedFallbackPosition,
               fallbackDuration = expectedFallbackDuration,
+              cropActive = cropActive,
               fallbackVideoZoom = expectedVideoZoom,
               videoAspect = expectedVideoAspect,
               customAspectRatio = expectedCustomAspectRatio,
@@ -8477,7 +8486,8 @@ class PlayerActivity :
     isAudioPlayback: Boolean,
     fallbackPosition: Int,
     fallbackDuration: Int,
-    fallbackVideoZoom: Float,
+    cropActive: Boolean,
+    fallbackVideoZoom: Float?,
     videoAspect: String,
     customAspectRatio: Float,
     expectedSubtitleState: PlayerViewModel.ExternalSubtitleStateSnapshot,
@@ -8566,7 +8576,7 @@ class PlayerActivity :
           .all { it != null },
       playbackSettingsAreKnown = speed != null && zoom != null,
       playbackSpeed = speed ?: DEFAULT_PLAYBACK_SPEED,
-      videoZoom = zoom?.toFloat() ?: fallbackVideoZoom,
+      videoZoom = if (cropActive) fallbackVideoZoom else zoom?.toFloat() ?: fallbackVideoZoom,
       videoAspect = videoAspect,
       customAspectRatio = customAspectRatio,
       sid = sid ?: -1,
@@ -8660,7 +8670,7 @@ class PlayerActivity :
           .all { it != null },
       playbackSettingsAreKnown = if (nativeEngineActive) nativePositionIsKnown else speed != null && zoom != null,
       playbackSpeed = if (nativeEngineActive) nativePlaybackSpeed().toDouble() else speed ?: DEFAULT_PLAYBACK_SPEED,
-      videoZoom = if (nativeEngineActive) viewModel.videoZoom.value else zoom?.toFloat() ?: viewModel.videoZoom.value,
+      videoZoom = if (viewModel.dynamicCropApplies()) viewModel.manualCropZoom else zoom?.toFloat() ?: viewModel.videoZoom.value,
       videoAspect = persistedAspect.first,
       customAspectRatio = persistedAspect.second,
       sid = sid ?: -1,
@@ -8884,6 +8894,7 @@ class PlayerActivity :
 
       withContext(Dispatchers.Main.immediate) {
         if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return@withContext
+        if (state != null) viewModel.restoreVideoZoom(state.videoZoom)
         restorePerVideoAspectIfCurrent(
           hasSavedState = state != null,
           rememberVideoAspectPerVideo = playerPreferences.rememberVideoAspectPerVideo.get(),
@@ -8965,9 +8976,6 @@ class PlayerActivity :
     PlaybackSession.setPropertyDouble("audio-delay", audioDelay)
     PlaybackSession.setPropertyDouble("sub-speed", state.subSpeed)
     PlaybackSession.setPropertyDouble("secondary-sub-speed", secondarySubSpeed)
-
-    // Restore video zoom from saved state
-    viewModel.setVideoZoom(if (viewModel.dynamicCropApplies()) 0f else state.videoZoom)
   }
 
   /** Restore common per-video settings on Native as well as MPV. MPV-only timing and
@@ -8982,7 +8990,7 @@ class PlayerActivity :
     }
     nativeEngineOrNull()?.restoreTrackSelections(state?.audioSelection, state?.subtitleSelection)
     nativeSetSpeed(state?.playbackSpeed?.toFloat() ?: DEFAULT_PLAYBACK_SPEED.toFloat())
-    viewModel.setVideoZoom(if (viewModel.dynamicCropApplies()) 0f else state?.videoZoom ?: playerPreferences.defaultVideoZoom.get())
+    viewModel.restoreVideoZoom(state?.videoZoom ?: playerPreferences.defaultVideoZoom.get())
     val aspectChangeIntent = userAspectChangeIntentToken
     if (shouldApplyAspectRestoreForLoad(
         loadGenerationIsCurrent = requestGeneration == mediaRequestGeneration,

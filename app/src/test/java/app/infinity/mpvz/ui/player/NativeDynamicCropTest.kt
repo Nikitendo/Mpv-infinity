@@ -70,16 +70,82 @@ class NativeDynamicCropTest {
       .substringAfter("fun finish(").substringBefore("tracker.observe(result)")
     val stale = finish.substringAfter("pending = false", "").substringAfter("epoch != sampleEpoch", "")
       .substringBefore("} else")
-    assertTrue(stale.substringAfter("nextSample = 0L", "").contains("sample()"))
+    assertTrue(stale.substringAfter("reads.reset()", "").contains("sample()"))
   }
 
-  @Test fun failedReadSchedulesOnlyOneRetryForTheCurrentFrame() {
-    val controller = File(src, "SurfaceCropController.kt").readText()
-    val retry = controller.substringAfter("if (allowRetry)", "").substringBefore("}, deadline)")
-    assertTrue(controller.contains("requestSample(allowRetry = true)"))
-    assertTrue(retry.contains("main.postAtTime("))
-    assertTrue(retry.contains("token == generation && epoch == sampleEpoch && nextSample == deadline"))
-    assertTrue(retry.contains("requestSample(allowRetry = false)"))
+  @Test fun coalescedClockUpdatesAtHighSpeedDoNotInterruptConfirmation() {
+    assertFalse(cropClockJump(0.8, 200, 4.0, paused = false))
+    assertFalse(cropClockJump(1.0, 1000, null, paused = false))
+    assertTrue(cropClockJump(4.0, 200, 4.0, paused = false))
+    assertTrue(cropClockJump(1.0, 5000, 4.0, paused = true))
+    assertTrue(cropClockJump(-2.0, 20, 1.0, paused = false))
+  }
+
+  @Test fun failedReadRetriesOnceUnlessZoomOrAnotherReadIntervenes() {
+    var now = 100L
+    var zoom = 0f
+    var retries = 0
+    var queued: Pair<Long, () -> Unit>? = null
+    lateinit var reads: CropReadSchedule
+    reads = CropReadSchedule(
+      eligible = { zoom == 0f },
+      postAt = { deadline, action -> queued = deadline to action },
+      retry = {
+        assertTrue(reads.ready(now))
+        retries++
+        reads.started(now)
+        reads.failed(now, allowRetry = false)
+      },
+    )
+    fun failAndAdvance(beforeRetry: () -> Unit) {
+      reads.reset()
+      reads.started(now)
+      reads.failed(now, allowRetry = true)
+      val (deadline, action) = checkNotNull(queued)
+      queued = null
+      assertEquals(now + 64L, deadline)
+      assertFalse(reads.ready(deadline - 1))
+      now = deadline
+      beforeRetry()
+      action()
+      assertNull(queued)
+    }
+    failAndAdvance {}
+    assertEquals(1, retries)
+    failAndAdvance { reads.reset() } // seek or detach
+    failAndAdvance { reads.started(now) }
+    failAndAdvance { zoom = 1f }
+    assertFalse(reads.ready(now))
+    assertEquals(1, retries)
+    zoom = 0f
+    assertTrue(reads.ready(now))
+  }
+
+  @Test fun optionalCropFallsBackOnTheSameFrameOnlyForIsolatedErrors() {
+    fun draw(errors: List<Int>, throws: Boolean = false): Pair<Int, String> {
+      val results = errors.iterator()
+      var calls = ""
+      val status = drawWithCropFallback(
+        enabled = true,
+        readError = { results.next() },
+        drawCrop = {
+          calls += "crop "
+          if (throws) error("compile failed")
+        },
+        disableCrop = { _, _ -> calls += "disable " },
+        drawFrame = { calls += "fit " },
+      )
+      return status to calls.trim()
+    }
+    val invalid = android.opengl.GLES20.GL_INVALID_OPERATION
+    val oom = android.opengl.GLES20.GL_OUT_OF_MEMORY
+    assertEquals(0 to "crop", draw(listOf(0, 0)))
+    assertEquals(0 to "crop disable fit", draw(listOf(0, invalid, 0, 0)))
+    assertEquals(0 to "crop disable fit", draw(listOf(0, 0, 0, 0), throws = true))
+    assertEquals(invalid to "", draw(listOf(invalid)))
+    assertEquals(oom to "crop", draw(listOf(0, oom)))
+    assertEquals(oom to "crop disable", draw(listOf(0, invalid, oom)))
+    assertEquals(invalid to "crop disable fit", draw(listOf(0, invalid, 0, invalid)))
   }
 
   @Test fun mpvFramingNeverTurnsOffProportionalRendering() {

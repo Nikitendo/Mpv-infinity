@@ -395,7 +395,7 @@ class Media3FlowVideoSink(
       field = value
     }
   private var dynamicRenderer: DynamicCropRenderer? = null
-  private var dynamicCompileFailed = false
+  private var failedCropRevision = -1L
   private var presentationBlitProgram = 0
   private var presentationBlitImageLocation = -1
   private var presentationBlitTextureScaleLocation = -1
@@ -1452,7 +1452,7 @@ class Media3FlowVideoSink(
     makePresentationPbufferCurrent()
     dynamicRenderer?.release()
     dynamicRenderer = null
-    dynamicCompileFailed = false
+    failedCropRevision = -1L
     if (presentationBlitProgram != 0) GLES20.glDeleteProgram(presentationBlitProgram)
     presentationBlitProgram = 0
     if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
@@ -2703,22 +2703,30 @@ class Media3FlowVideoSink(
     // The slot fence has signalled. Analyze the actual presentation texture, including
     // interpolated frames, before submitting this very buffer to the display.
     val dynamic = dynamicCropEnabled && (frame.format?.rotationDegrees ?: 0) == 0
-    if (dynamic && dynamicRenderer == null && !dynamicCompileFailed) {
-      dynamicRenderer = runCatching { DynamicCropRenderer(appContext) }
-        .onFailure {
-          Log.w(logTag, "Unable to initialize dynamic crop; falling back to Fit", it)
-          dynamicCompileFailed = true
-          consumePresentationGlError()
-        }.getOrNull()
-    }
-    val crop = dynamicRenderer
-    if (dynamic && crop != null) {
-      val par = frame.format?.pixelWidthHeightRatio?.takeIf { it.isFinite() && it > 0f } ?: 1f
-      crop.draw(
-        slot.textureId, frame.frameWidth.toFloat() * par / frame.frameHeight,
-        frame.outputWidth, frame.outputHeight, frame.streamGeneration, cropRevision, frame.sourcePtsUs,
-      )
-    } else {
+    val revision = cropRevision
+    val drawError = drawWithCropFallback(
+      enabled = dynamic && failedCropRevision != revision,
+      readError = ::consumePresentationGlError,
+      drawCrop = {
+        val crop = dynamicRenderer ?: DynamicCropRenderer(appContext).also { dynamicRenderer = it }
+        val par = frame.format?.pixelWidthHeightRatio?.takeIf { it.isFinite() && it > 0f } ?: 1f
+        crop.draw(
+          slot.textureId, frame.frameWidth.toFloat() * par / frame.frameHeight,
+          frame.outputWidth, frame.outputHeight, frame.streamGeneration, revision, frame.sourcePtsUs,
+        )
+      },
+      disableCrop = { error, failure ->
+        Log.w(logTag, "Disabling dynamic crop after presentation error 0x${error.toString(16)}", failure)
+        failedCropRevision = revision
+        // Restore the window target and client vertex arrays before the ordinary blit.
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
+        GLES20.glDisableVertexAttribArray(0)
+        GLES20.glUseProgram(0)
+        dynamicRenderer?.release()
+        dynamicRenderer = null
+      },
+    ) {
       val geometry = Media3FlowGeometry.blitGeometry(
         frame.frameWidth,
         frame.frameHeight,
@@ -2743,7 +2751,6 @@ class Media3FlowVideoSink(
       GLES20.glUniform1i(presentationBlitRotationLocation, geometry.rotationDegrees)
       drawPresentationFullscreenTriangle()
     }
-    val drawError = consumePresentationGlError()
     val presentationTimeSet = EGLExt.eglPresentationTimeANDROID(
       eglDisplay,
       windowSurface,
@@ -2873,10 +2880,14 @@ class Media3FlowVideoSink(
   }
 
   private fun consumePresentationGlError(): Int {
-    val firstError = GLES20.glGetError()
-    var errorCount = if (firstError == GLES20.GL_NO_ERROR) 0 else 1
-    while (errorCount < 16 && GLES20.glGetError() != GLES20.GL_NO_ERROR) errorCount++
-    return firstError
+    var result = GLES20.GL_NO_ERROR
+    repeat(16) {
+      val error = GLES20.glGetError()
+      if (error == GLES20.GL_NO_ERROR) return result
+      // Do not hide a fatal error behind an earlier invalid command.
+      if (result == GLES20.GL_NO_ERROR || !recoverableCropError(error)) result = error
+    }
+    return result
   }
 
   private fun handlePresenterException(error: Throwable) {
@@ -3188,7 +3199,7 @@ class Media3FlowVideoSink(
     destroyWindowSurfaceOnPresentationThread()
     dynamicRenderer?.release()
     dynamicRenderer = null
-    dynamicCompileFailed = false
+    failedCropRevision = -1L
     if (presentationBlitProgram != 0) GLES20.glDeleteProgram(presentationBlitProgram)
     presentationBlitProgram = 0
     if (eglDisplay != EGL14.EGL_NO_DISPLAY) {
