@@ -3527,12 +3527,7 @@ class MediaPlaybackService :
       videoZoom = if (playerPreferences.dynamicCrop.get() &&
         !MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.DYNAMIC_CROP)
       ) {
-        val session = PlaybackSession.state.value
-        if (generation > 0L && generation == session.activeGeneration &&
-          generation == session.generation && session.currentItem?.stableId == identifier
-        ) {
-          serviceCropZoom(generation, identifier, PlaybackStateSaveCoordinator.manualCropZoom)
-        } else null
+        PlaybackStateSaveCoordinator.activeCropZoom(PlaybackSession.state.value, generation, identifier)?.zoom
       } else {
         zoom?.toFloat() ?: oldState?.videoZoom ?: 0f
       },

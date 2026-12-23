@@ -2248,15 +2248,19 @@ class PlayerViewModel(
   internal val mpvDynamicCrop = _mpvDynamicCrop.asStateFlow()
   private var savedManualAspect: Pair<String, Float>? = null
   internal var manualCropZoom: Float? = null
-    private set(value) {
-      field = value
-      if (value == null || isNativeEngineActive()) return
-      val session = PlaybackSession.state.value
-      val id = session.currentItem?.stableId ?: return
-      if (session.activeGeneration == session.generation && session.generation > 0L) {
-        PlaybackStateSaveCoordinator.manualCropZoom = ManualCropZoom(session.generation, id, value)
-      }
+    private set
+
+  private fun rememberCropZoom(value: Float?, visibleZoom: Float) {
+    manualCropZoom = value
+    if (value == null || isNativeEngineActive()) return
+    val session = PlaybackSession.state.value
+    val id = session.currentItem?.stableId ?: return
+    if (session.activeGeneration == session.generation && session.generation > 0L) {
+      PlaybackStateSaveCoordinator.manualCropZoom =
+        ManualCropZoom(session.generation, id, value, visibleZoom, savedManualAspect)
     }
+  }
+
   // Main-thread saves and renderer restarts may span several user gestures or toggles.
   internal var zoomRevision = 0L
     private set
@@ -3074,6 +3078,21 @@ class PlayerViewModel(
       charging = charging,
       plugged = pluggedExtra != 0,
     )
+  }
+
+  // A fresh Activity can join a running session without loading the file again.
+  // Adopt the parked zoom without changing what the live renderer is showing.
+  internal fun adoptMpvCropZoom(generation: Long, mediaId: String) {
+    if (isNativeEngineActive() || !dynamicCropApplies()) return
+    val saved = PlaybackStateSaveCoordinator.activeCropZoom(PlaybackSession.state.value, generation, mediaId)
+    manualCropZoom = saved?.zoom
+    savedManualAspect = saved?.manualAspect
+    if (saved != null) _videoZoom.value = saved.visibleZoom
+  }
+
+  internal fun onMpvReloadReady() {
+    // Include gestures made while the replacement core was still loading.
+    if (dynamicCropApplies()) rememberCropZoom(manualCropZoom, _videoZoom.value)
   }
 
   internal fun onSameVideoReloadStarted() {
@@ -6829,6 +6848,7 @@ class PlayerViewModel(
     if (!showUpdate && dynamicCropApplies()) {
       if (playerPreferences.rememberVideoAspectPerVideo.get()) {
         savedManualAspect = aspectName to customAspectRatio
+        rememberCropZoom(manualCropZoom, _videoZoom.value)
       }
       changeVideoAspect(VideoAspect.Fit, showUpdate = false, persistGlobal = false)
       return
@@ -6889,7 +6909,7 @@ class PlayerViewModel(
       if (playerPreferences.rememberVideoAspectPerVideo.get()) {
         savedManualAspect = _videoAspect.value.name to _currentAspectRatio.value.toFloat()
       }
-      manualCropZoom = _videoZoom.value
+      rememberCropZoom(_videoZoom.value, 0f)
       applyVideoZoom(0f)
       resetVideoPan()
       changeVideoAspect(VideoAspect.Fit, showUpdate = false, persistGlobal = false)
@@ -7384,7 +7404,7 @@ class PlayerViewModel(
   // A loaded zoom belongs to the video. Only the renderer temporarily uses zero for Fit.
   internal fun restoreVideoZoom(zoom: Float) {
     val crop = dynamicCropApplies()
-    manualCropZoom = zoom.takeIf { crop }
+    rememberCropZoom(zoom.takeIf { crop }, 0f)
     applyVideoZoom(if (crop) 0f else zoom)
   }
 
@@ -7397,7 +7417,7 @@ class PlayerViewModel(
   fun setVideoZoom(zoom: Float) {
     zoomRevision++
     applyVideoZoom(zoom)
-    if (dynamicCropApplies()) manualCropZoom = _videoZoom.value
+    if (dynamicCropApplies()) rememberCropZoom(_videoZoom.value, _videoZoom.value)
   }
 
   internal fun currentMpvFraming() = MpvRestartFraming(
@@ -7406,7 +7426,7 @@ class PlayerViewModel(
 
   internal fun restoreMpvFraming(captured: MpvRestartFraming) {
     val framing = captured.resolve(currentMpvFraming(), dynamicCropApplies())
-    manualCropZoom = framing.manualZoom
+    rememberCropZoom(framing.manualZoom, framing.visibleZoom)
     _videoPanX.value = framing.panX
     _videoPanY.value = framing.panY
     applyVideoZoom(framing.visibleZoom)
@@ -7464,7 +7484,7 @@ class PlayerViewModel(
   ) {
     val clampedZoom = zoom.coerceIn(VideoZoomPanMath.MIN_ZOOM, VideoZoomPanMath.MAX_ZOOM)
     zoomRevision++
-    if (dynamicCropApplies()) manualCropZoom = clampedZoom
+    if (dynamicCropApplies()) rememberCropZoom(clampedZoom, clampedZoom)
     val attachedHost = hostOrNull
     if (attachedHost?.isNativeEngineActive() == true) {
       _videoZoom.value = clampedZoom

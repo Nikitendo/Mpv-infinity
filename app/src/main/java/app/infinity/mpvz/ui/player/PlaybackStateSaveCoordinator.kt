@@ -7,13 +7,32 @@
 package app.infinity.mpvz.ui.player
 
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /** Serializes playback-state writes and prevents an older capture overwriting a newer one. */
 internal object PlaybackStateSaveCoordinator {
   // Only the current MPV item needs a handoff. Readers verify both identity and generation.
-  @Volatile var manualCropZoom: ManualCropZoom? = null
+  private val cropZoom = AtomicReference<ManualCropZoom?>()
+  var manualCropZoom: ManualCropZoom?
+    get() = cropZoom.get()
+    set(value) = cropZoom.set(value)
+
+  fun activeCropZoom(session: PlaybackSessionState, generation: Long, mediaId: String): ManualCropZoom? {
+    if (generation != session.activeGeneration || generation != session.generation ||
+      session.currentItem?.stableId != mediaId
+    ) return null
+    return matchingCropZoom(generation, mediaId, manualCropZoom)
+  }
+
+  // Called on the load worker before mpv can mark a same-item restart READY.
+  // Never overwrite a newer handoff from the UI.
+  fun carryManualCropZoom(previous: Long, generation: Long, mediaId: String) {
+    if (generation <= previous) return
+    val saved = matchingCropZoom(previous, mediaId, manualCropZoom) ?: return
+    cropZoom.compareAndSet(saved, saved.copy(generation = generation))
+  }
 
   private val sequence = AtomicLong(0L)
   private val mutex = Mutex()

@@ -990,6 +990,7 @@ class PlayerActivity :
                   verifyNativePathAfterRestart = true,
                   positionRestoreOverride = PlaybackPositionRestoreOverride(state.positionSeconds, paused = true),
                   onGenerationReserved = { token ->
+                    PlaybackStateSaveCoordinator.carryManualCropZoom(state.sessionGeneration, token, item.stableId)
                     loadGeneration = token
                     mpvInterpolationReloadGeneration = token
                     mpvAspectLoadRequestGeneration[token] = request
@@ -3383,11 +3384,7 @@ class PlayerActivity :
                       // still expose the previous buffer, so recheck after the first read.
                       delay(if (paused.value == true) 96L else 32L)
                       waitingForRedraw = false
-                      refreshCropAfterZoom(
-                        paused = { paused.value == true },
-                        sample = crop::sample,
-                        waitForRead = { delay(128L) },
-                      )
+                      crop.refreshAfterZoom(paused = { paused.value == true }) { delay(it) }
                     }
                   }
                 }
@@ -5001,6 +4998,7 @@ class PlayerActivity :
     setIntent(mediaIntent)
 
     if (isReady) {
+      viewModel.adoptMpvCropZoom(sessionState.generation, currentItem.stableId)
       viewModel.onVideoLoadCompleted()
     } else {
       viewModel.onVideoLoadStarted()
@@ -7592,6 +7590,7 @@ class PlayerActivity :
         if (playWhenFileLoaded) {
           playWhenFileLoaded = false
         }
+        if (mpvInterpolationReloadGeneration == loadGeneration) viewModel.onMpvReloadReady()
         viewModel.onVideoLoadCompleted()
         handleFileLoaded(loadGeneration)
         consumePendingWidgetMediaAction()

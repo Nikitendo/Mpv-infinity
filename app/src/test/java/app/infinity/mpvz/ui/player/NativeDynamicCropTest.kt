@@ -104,30 +104,69 @@ class NativeDynamicCropTest {
     assertEquals(reset, pinch.resolve(reset, cropActive = false))
   }
 
-  @Test fun pausedZoomResetToleratesBusyCopiesAndAnInconclusiveRead() = kotlinx.coroutines.runBlocking {
-    for (miss in 0 until 6) {
+  @Test fun pausedZoomResetToleratesBusyCopiesAndTwoInconclusiveReads() = kotlinx.coroutines.runBlocking {
+    for (first in 0..7) for (second in first + 1..8) {
       tracker.reset()
       var attempts = 0
       var accepted = 0
+      var streak = 0
+      var pending = false
       refreshCropAfterZoom(
         paused = { true },
         sample = {
-          val busy = attempts++ % 2 == 0
-          if (!busy) tracker.observe(if (accepted++ == miss) null else detector.measure(wide))
-          !busy
+          pending = attempts++ % 2 != 0
+          pending
         },
-        waitForRead = {},
+        validStreak = { streak },
+        waitForRead = {
+          if (pending) {
+            val miss = accepted == first || accepted == second
+            tracker.observe(if (miss) null else detector.measure(wide))
+            streak = if (miss) 0 else streak + 1
+            accepted++
+          }
+        },
       )
-      assertEquals(6, accepted)
+      assertTrue(accepted in 3..9)
       assertEquals(wideScale, tracker.scale(2400, 1440), 0f)
     }
-    var stalled = 0
-    refreshCropAfterZoom({ true }, { stalled++; false }, {})
-    assertEquals(12, stalled)
-    var paused = true
-    var started = 0
-    refreshCropAfterZoom({ paused }, { started++; true }, { paused = false })
-    assertEquals(1, started)
+  }
+
+  @Test fun pausedZoomRefreshBoundsStallsErrorsAndCancellation() = kotlinx.coroutines.runBlocking {
+    for (available in listOf(false, true)) {
+      var attempts = 0
+      var retries = 0
+      refreshCropAfterZoom({ true }, { attempts++; available }, { 0 }) { if (it == 1000L) retries++ }
+      assertEquals(if (available) 10 else 19, attempts)
+      assertEquals(1, retries)
+    }
+    for (cancelAt in listOf(128L, 1000L)) {
+      var paused = true
+      var started = 0
+      refreshCropAfterZoom({ paused }, { started++; true }, { 0 }) { if (it == cancelAt) paused = false }
+      assertEquals(if (cancelAt == 128L) 1 else 9, started)
+    }
+  }
+
+  @Test fun delayedPausedRetryCanConfirmANewFormat() = kotlinx.coroutines.runBlocking {
+    var recovered = false
+    var streak = 0
+    var attempts = 0
+    refreshCropAfterZoom(
+      paused = { true },
+      sample = {
+        attempts++
+        if (recovered) {
+          tracker.observe(detector.measure(wide))
+          streak++
+        }
+        true
+      },
+      validStreak = { streak },
+      waitForRead = { if (it == 1000L) recovered = true },
+    )
+    assertEquals(12, attempts)
+    assertEquals(wideScale, tracker.scale(2400, 1440), 0f)
   }
 
   @Test fun failedReadRetriesOnceUnlessZoomOrAnotherReadIntervenes() {

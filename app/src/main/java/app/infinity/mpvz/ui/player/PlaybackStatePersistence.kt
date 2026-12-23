@@ -25,12 +25,18 @@ internal fun secondarySubtitleSpeedForRestore(
 ): Double = savedSpeed.takeIf { it in 0.1..10.0 } ?: primarySpeed
 
 /** The service may win the save race after the Activity goes into the background. */
-internal data class ManualCropZoom(val generation: Long, val mediaId: String, val zoom: Float)
+internal data class ManualCropZoom(
+  val generation: Long,
+  val mediaId: String,
+  val zoom: Float,
+  val visibleZoom: Float = 0f,
+  val manualAspect: Pair<String, Float>? = null,
+)
 
 // Even nonzero renderer zoom may have survived a playlist advance. Without an
 // item-specific handoff, preserve the destination video's previous database value.
-internal fun serviceCropZoom(generation: Long, mediaId: String, manual: ManualCropZoom?): Float? =
-  manual?.takeIf { generation > 0L && it.generation == generation && it.mediaId == mediaId }?.zoom
+internal fun matchingCropZoom(generation: Long, mediaId: String, manual: ManualCropZoom?): ManualCropZoom? =
+  manual?.takeIf { generation > 0L && it.generation == generation && it.mediaId == mediaId }
 
 internal data class PlaybackStateSnapshot(
   val mediaIdentifier: String,

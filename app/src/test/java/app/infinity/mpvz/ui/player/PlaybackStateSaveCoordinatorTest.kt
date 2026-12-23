@@ -17,6 +17,51 @@ import org.junit.Test
 
 class PlaybackStateSaveCoordinatorTest {
   @Test
+  fun reattachAdoptsParkedOrVisibleZoomOnlyFromTheActiveItem() {
+    val coordinator = PlaybackStateSaveCoordinator
+    val original = coordinator.manualCropZoom
+    try {
+      val session = PlaybackSessionState(
+        phase = PlaybackPhase.BACKGROUND, generation = 9L, activeGeneration = 9L,
+        currentItem = PlaybackItem("episode", "file:///episode.mkv"),
+      )
+      val parked = ManualCropZoom(9L, "episode", 0.75f, 0f, "Custom" to 1.85f)
+      for (saved in listOf(parked, parked.copy(visibleZoom = 0.75f))) {
+        coordinator.manualCropZoom = saved
+        assertEquals(saved, coordinator.activeCropZoom(session, 9L, "episode"))
+        assertEquals(null, coordinator.activeCropZoom(session.copy(activeGeneration = 8L), 9L, "episode"))
+        assertEquals(null, coordinator.activeCropZoom(session.copy(generation = 10L), 9L, "episode"))
+        assertEquals(null, coordinator.activeCropZoom(session.copy(currentItem = null), 9L, "episode"))
+        assertEquals(null, coordinator.activeCropZoom(session, 9L, "other"))
+      }
+    } finally {
+      coordinator.manualCropZoom = original
+    }
+  }
+
+  @Test
+  fun restartCarriesOnlyMatchingZoomBeforeTheSurfaceIsRestored() {
+    val coordinator = PlaybackStateSaveCoordinator
+    val original = coordinator.manualCropZoom
+    try {
+      val saved = ManualCropZoom(7L, "episode", 0.75f)
+      coordinator.manualCropZoom = saved
+      coordinator.carryManualCropZoom(7L, 8L, "other")
+      coordinator.carryManualCropZoom(6L, 8L, "episode")
+      coordinator.carryManualCropZoom(7L, 6L, "episode")
+      assertEquals(saved, coordinator.manualCropZoom)
+      coordinator.carryManualCropZoom(7L, 9L, "episode")
+      assertEquals(0.75f, matchingCropZoom(9L, "episode", coordinator.manualCropZoom)?.zoom)
+      assertEquals(null, matchingCropZoom(7L, "episode", coordinator.manualCropZoom)?.zoom)
+      coordinator.manualCropZoom = ManualCropZoom(9L, "episode", 0f)
+      coordinator.carryManualCropZoom(7L, 10L, "episode")
+      assertEquals(0f, matchingCropZoom(9L, "episode", coordinator.manualCropZoom)?.zoom)
+    } finally {
+      coordinator.manualCropZoom = original
+    }
+  }
+
+  @Test
   fun concurrentWriterWaitsForSuspendedDatabaseWrite() = runBlocking {
     val media = "concurrent-${PlaybackStateSaveCoordinator.nextSequence()}"
     val first = PlaybackStateSaveCoordinator.nextSequence()

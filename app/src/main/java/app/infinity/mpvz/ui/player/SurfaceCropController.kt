@@ -42,25 +42,40 @@ internal class CropPlaybackClock {
 }
 
 /**
- * After a paused zoom reset, six accepted reads allow three consecutive samples
- * even if one frame is inconclusive. Busy PixelCopy slots do not spend that budget.
- * Limit wakeups too, in case the surface becomes unavailable or a copy stalls.
+ * A new format can require three consecutive measurements. Two inconclusive
+ * reads can break two runs of two, so allow up to nine copies, including misses.
+ * Also bound wakeups when a busy or unavailable surface rejects requests.
  */
 internal suspend fun refreshCropAfterZoom(
   paused: () -> Boolean,
   sample: () -> Boolean,
-  waitForRead: suspend () -> Unit,
+  validStreak: () -> Int,
+  waitForRead: suspend (Long) -> Unit,
 ) {
-  var remaining = 6
-  repeat(12) {
-    if (it != 0) {
-      if (!paused()) return
-      waitForRead()
-      if (!paused()) return
-    }
-    if (sample() && --remaining == 0) return
+  var accepted = 0
+  var measured = false
+  for (attempt in 1..18) {
+    if (sample()) accepted++
+    if (!paused()) return
+    waitForRead(128L)
+    if (!paused()) return
+    val streak = validStreak()
+    if (streak >= 3) return
+    if (streak > 0) measured = true
+    if (accepted == 9) break
+  }
+  // One last chance after the maximum read backoff. Only corroborate a
+  // successful retry. Never poll a continuously failing surface indefinitely.
+  if (measured) return
+  waitForRead(MAX_READ_BACKOFF_MS)
+  if (!paused() || validStreak() > 0 || !sample()) return
+  repeat(2) {
+    waitForRead(128L)
+    if (!paused() || validStreak() == 0 || !sample()) return
   }
 }
+
+private const val MAX_READ_BACKOFF_MS = 1000L
 
 /** Main-thread timing of surface reads. A retry never schedules a second retry. */
 internal class CropReadSchedule(
@@ -90,7 +105,7 @@ internal class CropReadSchedule(
   }
 
   fun failed(now: Long, allowRetry: Boolean) {
-    deadline = now + (64L shl failures).coerceAtMost(1000L)
+    deadline = now + (64L shl failures).coerceAtMost(MAX_READ_BACKOFF_MS)
     failures = (failures + 1).coerceAtMost(4)
     if (!allowRetry) return
     val token = revision
@@ -121,6 +136,7 @@ internal class SurfaceCropController(
   private val detector = LetterboxDetector()
   private val tracker = LetterboxTracker()
   private var sampleEpoch = 0L
+  private var validStreak = 0
   private val reads = CropReadSchedule(
     eligible,
     postAt = { deadline, retry -> main.postAtTime({ retry() }, deadline) },
@@ -170,8 +186,19 @@ internal class SurfaceCropController(
     sample()
   }
 
+  suspend fun refreshAfterZoom(paused: () -> Boolean, waitForRead: suspend (Long) -> Unit) {
+    val epoch = sampleEpoch
+    refreshCropAfterZoom(
+      paused = { epoch == sampleEpoch && paused() },
+      sample = { requestSample(allowRetry = !paused()) },
+      validStreak = { validStreak },
+      waitForRead = waitForRead,
+    )
+  }
+
   fun onSeek() {
     sampleEpoch++
+    validStreak = 0
     reads.reset()
     tracker.interrupt()
   }
@@ -267,6 +294,7 @@ internal class SurfaceCropController(
             // A pinch may also have started while PixelCopy was in flight.
             if (failed) reads.failed(SystemClock.uptimeMillis(), allowRetry) else reads.succeeded()
             tracker.observe(result)
+            validStreak = if (result == null) 0 else (validStreak + 1).coerceAtMost(3)
             resize()
           }
         }
