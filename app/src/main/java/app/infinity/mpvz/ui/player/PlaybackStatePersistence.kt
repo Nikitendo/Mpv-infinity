@@ -38,13 +38,15 @@ internal data class ManualCropZoom(
 internal fun matchingCropZoom(generation: Long, mediaId: String, manual: ManualCropZoom?): ManualCropZoom? =
   manual?.takeIf { generation > 0L && it.generation == generation && it.mediaId == mediaId }
 
+internal val PlaybackSessionState.readyForCrop: Boolean
+  get() = generation > 0L && generation == activeGeneration && currentItem != null &&
+    (phase == PlaybackPhase.READY || phase == PlaybackPhase.BACKGROUND)
+
 // A fresh screen need not have observed the live renderer's zoom. A missing
 // value must leave both the renderer and the preference untouched.
 internal fun PlaybackSessionState.zoomBeforeCrop(current: PlaybackSessionState, live: Double?): Float? {
-  val id = currentItem?.stableId ?: return null
-  if (generation <= 0L || generation != activeGeneration || generation != current.generation ||
-    generation != current.activeGeneration || current.currentItem?.stableId != id ||
-    current.phase !in setOf(PlaybackPhase.READY, PlaybackPhase.BACKGROUND)
+  if (!readyForCrop || !current.readyForCrop || generation != current.generation ||
+    currentItem?.stableId != current.currentItem?.stableId
   ) return null
   return live?.toFloat()?.takeIf { it.isFinite() }
 }

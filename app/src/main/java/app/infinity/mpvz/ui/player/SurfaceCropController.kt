@@ -50,37 +50,39 @@ internal suspend fun refreshCropAfterZoom(
   paused: () -> Boolean,
   sample: () -> Boolean,
   validStreak: () -> Int,
+  recover: () -> Unit,
   waitForRead: suspend (Long) -> Unit,
 ) {
   var accepted = 0
-  var measured = false
   for (attempt in 1..18) {
     if (sample()) accepted++
     if (!paused()) return
     waitForRead(128L)
     if (!paused()) return
-    val streak = validStreak()
-    if (streak >= 3) return
-    if (streak > 0) measured = true
+    if (validStreak() >= 3) return
     if (accepted == 9) break
   }
   // One last chance after the maximum read backoff. Only corroborate a
   // successful retry. Never poll a continuously failing surface indefinitely.
-  if (measured) return
+  // One or two slow successes can also exhaust the wakeup budget.
   waitForRead(MAX_READ_BACKOFF_MS)
-  repeat(3) {
-    val before = validStreak()
-    if (!paused() || before >= 3 || !sample()) return
-    // A copy can outlive a tick. Wait for evidence before spending another
-    // copy, with a hard deadline even if PixelCopy never calls back.
-    var ticks = 0
-    do {
-      waitForRead(128L)
-      if (!paused()) return
-      ticks++
-    } while (validStreak() == before && ticks < 4)
-    if (validStreak() <= before) return
+  if (paused() && validStreak() < 3) recover()
+}
+
+// Confirmation follows successful completions, even if a copy takes seconds.
+// A failed or stalled copy produces no callback and no further wakeups.
+internal fun recoverPausedCrop(
+  eligible: () -> Boolean,
+  request: (onValid: () -> Unit) -> Unit,
+  postNext: (() -> Unit) -> Unit,
+) {
+  fun read(remaining: Int) {
+    if (!eligible()) return
+    request {
+      if (remaining > 1 && eligible()) postNext { read(remaining - 1) }
+    }
   }
+  read(3)
 }
 
 private const val MAX_READ_BACKOFF_MS = 1000L
@@ -145,6 +147,7 @@ internal class SurfaceCropController(
   private val tracker = LetterboxTracker()
   private var sampleEpoch = 0L
   private var validStreak = 0
+  private var onValidRecovery: (() -> Unit)? = null
   private val reads = CropReadSchedule(
     eligible,
     postAt = { deadline, retry -> main.postAtTime({ retry() }, deadline) },
@@ -200,12 +203,23 @@ internal class SurfaceCropController(
       paused = { epoch == sampleEpoch && paused() },
       sample = { requestSample(allowRetry = !paused()) },
       validStreak = { validStreak },
+      recover = {
+        recoverPausedCrop(
+          eligible = { epoch == sampleEpoch && paused() && eligible() && validStreak < 3 },
+          request = { onValid ->
+            // A slow copy from the initial burst may still own the only slot.
+            if (pending || requestSample(allowRetry = false)) onValidRecovery = onValid
+          },
+          postNext = { next -> main.postDelayed({ next() }, 128L) },
+        )
+      },
       waitForRead = waitForRead,
     )
   }
 
   fun onSeek() {
     sampleEpoch++
+    onValidRecovery = null
     validStreak = 0
     reads.reset()
     tracker.interrupt()
@@ -292,18 +306,21 @@ internal class SurfaceCropController(
       fun finish(result: LetterboxDetector.Evidence?, failed: Boolean = false) {
         main.post {
           pending = false
+          val recovery = onValidRecovery
+          onValidRecovery = null
           if (token != generation || epoch != sampleEpoch ||
             w != pictureWidth(output) || h != output.height || maxWidth != target.width
           ) {
             // A paused seek may have delivered its only frame while this copy was pending.
             reads.reset()
-            sample()
+            if (sample()) onValidRecovery = recovery
           } else if (eligible()) {
             // A pinch may also have started while PixelCopy was in flight.
             if (failed) reads.failed(SystemClock.uptimeMillis(), allowRetry) else reads.succeeded()
             tracker.observe(result)
             validStreak = if (result == null) 0 else (validStreak + 1).coerceAtMost(3)
             resize()
+            if (result != null) recovery?.invoke()
           }
         }
       }

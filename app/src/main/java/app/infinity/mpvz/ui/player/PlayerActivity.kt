@@ -1052,11 +1052,19 @@ class PlayerActivity :
                   false
                 } == true
                 if (!stillCurrent()) return false
+                // A successor Activity can take ownership between native replay and the
+                // Main-thread pan restore. Leave the replacement renderer at the visible zoom.
+                val replay = withContext(Dispatchers.Main.immediate) {
+                  savedTransform.resolve(viewModel.currentMpvFraming(), viewModel.dynamicCropApplies())
+                }
                 mpvInterpolationNativeWork.execute {
                   if (stillCurrent()) {
                     state.doubleProperties.forEach { (key, value) ->
-                      // Restore zoom on Main once the latest crop preference is known.
-                      if (key != "video-zoom") PlaybackSession.setPropertyDouble(key, value)
+                      if (key != "video-zoom") {
+                        PlaybackSession.setPropertyDouble(key, value)
+                      } else if (replay.revision == viewModel.zoomRevision) {
+                        PlaybackSession.setPropertyDouble(key, replay.visibleZoom.toDouble())
+                      }
                     }
                     state.stringProperties.forEach { (key, value) ->
                       if (key != "video-aspect-override") PlaybackSession.setPropertyString(key, value)

@@ -2262,7 +2262,7 @@ class PlayerViewModel(
   }
 
   // Main-thread saves and renderer restarts may span several user gestures or toggles.
-  internal var zoomRevision = 0L
+  @Volatile internal var zoomRevision = 0L
     private set
 
   val videoAspect: StateFlow<VideoAspect> = _videoAspect.asStateFlow()
@@ -6909,8 +6909,11 @@ class PlayerViewModel(
       } else {
         if (MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.DYNAMIC_CROP)) return
         val session = PlaybackSession.state.value
-        val live = PlaybackSession.getPropertyDouble("video-zoom")
-        session.zoomBeforeCrop(PlaybackSession.state.value, live) ?: return
+        val live = PlaybackSession.getPropertyDoubleNow("video-zoom")
+        session.zoomBeforeCrop(PlaybackSession.state.value, live) ?: run {
+          showToast(appContext.getString(R.string.ui_loading_video_info))
+          return
+        }
       }
       if (playerPreferences.autoCropBlackBars.get()) setAutoCropBlackBars(false)
       if (playerPreferences.rememberVideoAspectPerVideo.get()) {

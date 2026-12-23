@@ -118,6 +118,7 @@ class NativeDynamicCropTest {
           pending
         },
         validStreak = { streak },
+        recover = { error("Two misses should not need recovery") },
         waitForRead = {
           if (pending) {
             val miss = accepted == first || accepted == second
@@ -136,49 +137,102 @@ class NativeDynamicCropTest {
     for (available in listOf(false, true)) {
       var attempts = 0
       var retries = 0
-      refreshCropAfterZoom({ true }, { attempts++; available }, { 0 }) { if (it == 1000L) retries++ }
+      refreshCropAfterZoom({ true }, { attempts++; available }, { 0 }, { attempts++ }) { if (it == 1000L) retries++ }
       assertEquals(if (available) 10 else 19, attempts)
       assertEquals(1, retries)
     }
     for (cancelAt in listOf(128L, 1000L)) {
       var paused = true
       var started = 0
-      refreshCropAfterZoom({ paused }, { started++; true }, { 0 }) { if (it == cancelAt) paused = false }
+      refreshCropAfterZoom({ paused }, { started++; true }, { 0 }, { started++ }) { if (it == cancelAt) paused = false }
       assertEquals(if (cancelAt == 128L) 1 else 9, started)
     }
   }
 
   @Test fun delayedPausedRetryCanConfirmANewFormat() = kotlinx.coroutines.runBlocking {
-    for (latency in listOf(10L, 210L, 500L, 600L)) {
+    for (latency in listOf(10L, 210L, 600L, 5000L)) {
       tracker.reset()
-      var recovered = false
-      var remaining = 0L
-      var streak = 0
       var attempts = 0
+      var now = 0L
+      var next: (() -> Unit)? = null
       refreshCropAfterZoom(
         paused = { true },
-        sample = {
-          attempts++
-          check(remaining <= 0)
-          if (recovered) remaining = latency
-          true
+        sample = { attempts++; true },
+        validStreak = { 0 },
+        recover = {
+          recoverPausedCrop(
+            eligible = { true },
+            request = { valid ->
+              attempts++
+              check(next == null)
+              next = {
+                now += latency
+                tracker.observe(detector.measure(wide))
+                valid()
+              }
+            },
+            postNext = { read -> next = { now += 128L; read() } },
+          )
         },
-        validStreak = { streak },
-        waitForRead = { elapsed ->
-          if (elapsed == 1000L) recovered = true
-          if (remaining > 0) {
-            remaining -= elapsed
-            if (remaining <= 0) {
-              tracker.observe(detector.measure(wide))
-              streak++
-            }
-          }
-        },
+        waitForRead = { now += it },
       )
-      val completed = latency <= 512L
-      assertEquals(if (completed) 12 else 10, attempts)
-      assertEquals(if (completed) wideScale else 1f, tracker.scale(2400, 1440), 0f)
+      assertEquals(10, attempts)
+      repeat(5) {
+        val run = checkNotNull(next)
+        next = null
+        run()
+      }
+      assertNull(next)
+      assertEquals(12, attempts)
+      assertEquals(9 * 128L + 1000L + 3 * latency + 2 * 128L, now)
+      assertEquals(wideScale, tracker.scale(2400, 1440), 0f)
     }
+  }
+
+  @Test fun slowPartialBurstStillGetsBoundedConfirmation() = kotlinx.coroutines.runBlocking {
+    var now = 0L
+    var pendingUntil = 0L
+    var valid = 0
+    var copies = 0
+    refreshCropAfterZoom(
+      paused = { true },
+      sample = {
+        if (now < pendingUntil) false else {
+          copies++
+          pendingUntil = now + 1500L
+          true
+        }
+      },
+      validStreak = { valid },
+      recover = {
+        recoverPausedCrop(
+          eligible = { valid < 3 },
+          request = { success -> copies++; valid++; success() },
+          postNext = { it() },
+        )
+      },
+      waitForRead = { elapsed ->
+        now += elapsed
+        if (now >= pendingUntil && pendingUntil > 0L) {
+          valid++
+          pendingUntil = 0L
+        }
+      },
+    )
+    assertEquals(3, valid)
+    assertEquals(3, copies)
+  }
+
+  @Test fun recoveryStopsOnFailureOrLossOfEligibility() {
+    var active = true
+    var started = 0
+    var queued: (() -> Unit)? = null
+    recoverPausedCrop({ active }, { started++ }, { queued = it })
+    assertNull(queued)
+    recoverPausedCrop({ active }, { valid -> started++; valid() }, { queued = it })
+    active = false
+    checkNotNull(queued).invoke()
+    assertEquals(2, started)
   }
 
   @Test fun failedReadRetriesOnceUnlessZoomOrAnotherReadIntervenes() {

@@ -56,6 +56,7 @@ fun AspectRatioSheet(
   customRatios: List<AspectRatio>,
   dynamicCrop: Boolean,
   dynamicAllowed: Boolean,
+  dynamicReady: Boolean,
   onDynamicCropChanged: (Boolean) -> Unit,
   nativeActive: Boolean,
   autoCropEnabled: Boolean,
@@ -99,22 +100,27 @@ fun AspectRatioSheet(
             .padding(bottom = MaterialTheme.spacing.small),
       )
 
+      val canToggleDynamic = dynamicCrop || (dynamicAllowed && dynamicReady)
       Row(
         modifier = Modifier.playerSheetSettingRow(active = dynamicCrop)
-          .clickable(enabled = dynamicAllowed || dynamicCrop) { onDynamicCropChanged(!dynamicCrop) },
+          .clickable(enabled = canToggleDynamic) { onDynamicCropChanged(!dynamicCrop) },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(MaterialTheme.spacing.medium),
       ) {
         Column(modifier = Modifier.weight(1f)) {
           Text(androidx.compose.ui.res.stringResource(app.infinity.mpvz.R.string.dynamic_crop))
           Text(androidx.compose.ui.res.stringResource(
-            if (dynamicAllowed) app.infinity.mpvz.R.string.dynamic_crop_info else app.infinity.mpvz.R.string.dynamic_crop_config,
+            when {
+              !dynamicAllowed -> app.infinity.mpvz.R.string.dynamic_crop_config
+              !canToggleDynamic -> app.infinity.mpvz.R.string.ui_loading_video_info
+              else -> app.infinity.mpvz.R.string.dynamic_crop_info
+            },
           ))
         }
         GlassSwitch(
           checked = dynamicCrop,
           onCheckedChange = onDynamicCropChanged,
-          enabled = dynamicAllowed || dynamicCrop,
+          enabled = canToggleDynamic,
         )
       }
 

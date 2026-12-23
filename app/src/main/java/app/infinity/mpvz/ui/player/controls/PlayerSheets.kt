@@ -33,6 +33,8 @@ import app.infinity.mpvz.ui.player.Decoder
 import app.infinity.mpvz.ui.player.NativePlaybackSnapshot
 import app.infinity.mpvz.ui.player.Panels
 import app.infinity.mpvz.ui.player.PlaybackEngineMode
+import app.infinity.mpvz.ui.player.PlaybackSession
+import app.infinity.mpvz.ui.player.readyForCrop
 import app.infinity.mpvz.ui.player.Sheets
 import app.infinity.mpvz.ui.player.TrackNode
 import app.infinity.mpvz.ui.player.controls.components.MpvConfigOwnedSheet
@@ -461,6 +463,7 @@ fun PlayerSheets(
       val playerPreferences = koinInject<app.infinity.mpvz.preferences.PlayerPreferences>()
       val customRatiosSet by playerPreferences.customAspectRatios.collectAsState()
       val dynamicCrop by playerPreferences.dynamicCrop.collectAsState()
+      val session by PlaybackSession.state.composeCollectAsState()
       val autoCropEnabled by playerPreferences.autoCropBlackBars.collectAsState()
       val currentRatio by viewModel.currentAspectRatio.composeCollectAsState()
       val autoCropState by viewModel.autoCropState.composeCollectAsState()
@@ -483,6 +486,7 @@ fun PlayerSheets(
         customRatios = customRatios,
         dynamicCrop = dynamicCrop,
         dynamicAllowed = nativeActive || !isAnyMpvOptionOwnedByConfig(MpvConfigControlledFeatures.DYNAMIC_CROP),
+        dynamicReady = nativeActive || session.readyForCrop,
         onDynamicCropChanged = viewModel::setDynamicCrop,
         nativeActive = nativeActive,
         autoCropEnabled = autoCropEnabled,
