@@ -96,7 +96,15 @@ internal class LetterboxDetector {
   // Only for Native Direct. If standard checks fail, distinguish a dark
   // picture from flat bars using spatial support within the same bitmap.
   fun measureDirect(argb: IntArray): Evidence? {
-    measure(argb)?.let { return it }
+    measure(argb)?.let { standard ->
+      val inset = standard.inset
+      if (inset == 0) return standard
+      // Bright side lights can pass the standard checks. Inspect only the
+      // middle half at the proposed boundaries, without a second full scan.
+      return standard.takeIf {
+        hasMiddleDetail(argb, inset, 1) || hasMiddleDetail(argb, HEIGHT - 1 - inset, -1)
+      }
+    }
     for (row in 0 until HEIGHT) {
       var mask = 0
       var count = 0
@@ -123,8 +131,8 @@ internal class LetterboxDetector {
     // Tiny, weak borders can be encoding noise. Never learn them as a new format.
     if (edge in 3..7) return null
     val inset = if (edge < 3) 0 else edge
-    val upperMask = supportedSections(inset, 1)
-    val lowerMask = supportedSections(HEIGHT - 1 - inset, -1)
+    val upperMask = dimSections(inset, 1)
+    val lowerMask = dimSections(HEIGHT - 1 - inset, -1)
     // Side lights alone can end at matching rows in a full-frame night shot.
     // Require sustained detail in the middle half at either proposed bar.
     if (inset > 0 && ((upperMask or lowerMask) and OUTER_QUARTERS.inv()) == 0) return null
@@ -176,20 +184,36 @@ internal class LetterboxDetector {
     return -1
   }
 
-  // Six of ten adjacent rows must contain detail in the same section.
-  // At least one section must extend outside the center half.
-  private fun supportedSections(start: Int, step: Int): Int {
-    var supported = 0
+  private fun hasMiddleDetail(argb: IntArray, start: Int, step: Int): Boolean {
+    for (i in 0 until 10) {
+      val row = start + i * step
+      var mask = 0
+      for (x in 20 until 60) {
+        if (luminance(argb[row * WIDTH + x]) >= 11 * 256) mask = mask or (1 shl (x / 5))
+      }
+      sections[row] = mask
+    }
+    return supportedSections(start, step) != 0
+  }
+
+  private fun dimSections(start: Int, step: Int): Int {
     var normal = 0
     for (i in 0 until 10) normal += lit[start + i * step]
     if (normal < 6) return 0
+    val supported = supportedSections(start, step)
+    return if ((supported and OUTER_QUARTERS) == 0) 0 else supported
+  }
+
+  // Six of ten adjacent rows must contain detail in the same section.
+  private fun supportedSections(start: Int, step: Int): Int {
+    var supported = 0
     for (section in 0 until 16) {
       val bit = 1 shl section
       var rows = 0
       for (i in 0 until 10) if ((sections[start + i * step] and bit) != 0) rows++
       if (rows >= 6) supported = supported or bit
     }
-    return if ((supported and OUTER_QUARTERS) == 0) 0 else supported
+    return supported
   }
 
   private fun fullEdge(start: Int, step: Int): Boolean {

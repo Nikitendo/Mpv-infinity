@@ -604,15 +604,17 @@ class NativeDynamicCropTest {
     assertNull(detector.measureDirect(dimScene(6)))
   }
 
+  private fun dimSideLights(inset: Int) = IntArray(80 * 256) { i ->
+    val x = i % 80
+    val y = i / 80
+    val lit = y in inset until 256 - inset && (x < 12 || x >= 68)
+    val level = if (!lit) 0 else if (y % 3 == 0) 48 else 15
+    0xff000000.toInt() or (0x10101 * level)
+  }
+
   @Test fun directNativeDoesNotLearnDimSideLightsAsBars() {
     for (inset in listOf(8, 13, 26)) {
-      val sideLights = IntArray(80 * 256) { i ->
-        val x = i % 80
-        val y = i / 80
-        val lit = y in inset until 256 - inset && (x < 12 || x >= 68)
-        val level = if (!lit) 0 else if (y % 3 == 0) 48 else 15
-        0xff000000.toInt() or (0x10101 * level)
-      }
+      val sideLights = dimSideLights(inset)
       val direct = LetterboxTracker(directNative = true)
       val ambiguous = detector.measureDirect(sideLights)
       repeat(6) { direct.observe(ambiguous) }
@@ -622,6 +624,31 @@ class NativeDynamicCropTest {
       assertEquals(256f / (256 - 2 * inset), direct.scale(2400, 1440), 0f)
       repeat(6) { direct.observe(ambiguous) }
       assertEquals(256f / (256 - 2 * inset), direct.scale(2400, 1440), 0f)
+    }
+  }
+
+  @Test fun directNativeRejectsBrightSideLightsEvenWhenStandardEvidenceIsStrong() {
+    val sideLights = frame { x, y -> y in 26..229 && (x < 20 || x >= 60) }
+    val standard = LetterboxDetector.Evidence(26, strong = true)
+    assertEquals(standard, detector.measure(sideLights))
+    val direct = LetterboxTracker(directNative = true)
+    repeat(3) { direct.observe(detector.measureDirect(sideLights)) }
+    assertEquals(1f, direct.scale(2400, 1440), 0f)
+    assertNull(detector.measureDirect(sideLights))
+    assertEquals(standard, detector.measure(sideLights))
+  }
+
+  @Test fun directNativeAcceptsMiddleDetailAtEitherBoundaryAlone() {
+    for (boundary in listOf(26..35, 220..229)) {
+      val bright = frame { x, y ->
+        y in 26..229 && (x < 20 || x >= 60 || (y in boundary && x in 35..39))
+      }
+      assertEquals(LetterboxDetector.Evidence(26, strong = true), detector.measureDirect(bright))
+
+      val dim = dimSideLights(26)
+      for (y in boundary) dim.fill(0xff0f0f0f.toInt(), y * 80 + 35, y * 80 + 40)
+      assertNull(detector.measure(dim))
+      assertEquals(LetterboxDetector.Evidence(26, strong = false), detector.measureDirect(dim))
     }
   }
 
