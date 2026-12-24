@@ -873,6 +873,7 @@ class PlayerActivity :
         val item = session.currentItem ?: return@launch
         // Never retire the load that still owns a pending settings read.
         if (framingRestore.pendingFor(session) != null) {
+          retryFailedFramingRead()
           val settled = withTimeoutOrNull(5_000L) {
             while (ownsPlaybackSession() && framingRestore.pendingFor(PlaybackSession.state.value) != null) {
               delay(50L)
@@ -4977,6 +4978,16 @@ class PlayerActivity :
   }
 
   private val framingRestore get() = PlaybackStateSaveCoordinator.framingRestore
+  private var failedFramingRead: MpvFramingRestore.Request? = null
+
+  // Retry on demand only. A persistent storage error must neither write defaults
+  // nor start a polling loop. A new Activity already retries on attachment.
+  override fun retryFailedFramingRead() {
+    val failed = failedFramingRead ?: return
+    if (framingRestore.pendingFor(PlaybackSession.state.value) === failed) {
+      resumeFramingRestore(failed.generation, failed.mediaId)
+    }
+  }
 
   // Only repeat the database read for an unfinished restore. A zoom gesture
   // must not suppress a pending aspect, or an aspect choice suppress zoom.
@@ -4990,6 +5001,7 @@ class PlayerActivity :
     }
     if (!framing.pending) return
     val pending = framing.request
+    failedFramingRead = null
     lifecycleScope.launch {
       val saved = try {
         // Only the original load may migrate a legacy row. A second upsert
@@ -4999,7 +5011,11 @@ class PlayerActivity :
         throw cancelled
       } catch (error: Exception) {
         Log.w(TAG, "Cannot resume video framing restore", error)
-        null
+        // A failed lookup is not evidence that the video has no saved settings.
+        if (ownsPlaybackSession() && framingRestore.pendingFor(PlaybackSession.state.value) === pending) {
+          failedFramingRead = pending
+        }
+        return@launch
       }
       finishFramingRestore(pending, saved)
     }
@@ -9019,7 +9035,12 @@ class PlayerActivity :
     }.getOrElse { error ->
       if (error is CancellationException) throw error
       Log.e(TAG, "Error loading playback state", error)
-      withContext(Dispatchers.Main.immediate) { finishFramingRestore(framingRequest, null) }
+      withContext(Dispatchers.Main.immediate) {
+        // A track, migration or read failure must not make defaults persistable.
+        if (framingRequest != null && framingRestore.pendingFor(PlaybackSession.state.value) === framingRequest) {
+          resumeFramingRestore(framingRequest.generation, framingRequest.mediaId)
+        }
+      }
       false
     }
   }

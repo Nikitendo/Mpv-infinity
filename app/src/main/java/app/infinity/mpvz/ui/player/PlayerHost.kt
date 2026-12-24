@@ -117,6 +117,8 @@ interface PlayerHost {
 
   fun nativeSetDynamicCrop(enabled: Boolean) {}
 
+  fun retryFailedFramingRead() {}
+
   fun nativeSetVideoAspect(aspect: VideoAspect) {}
 
   fun nativeSetCustomAspectRatio(ratio: Double) {}

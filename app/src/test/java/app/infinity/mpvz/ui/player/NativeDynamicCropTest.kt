@@ -388,6 +388,43 @@ class NativeDynamicCropTest {
     }
   }
 
+  @Test fun readyServiceAttachmentWithoutAReadDoesNotBlockTheCropSwitch() {
+    val session = videoSession()
+    for (zoom in listOf(false, true)) {
+      val restore = MpvFramingRestore()
+      if (zoom) restore.zoomEdited(session) else restore.aspectEdited(session, "Crop" to -1f)
+      assertTrue(restore.canCapture(session))
+      assertFalse(restore.canCapture(videoSession(PlaybackPhase.LOADING)))
+      // If FILE_LOADED is subsequently delivered, only the missing field blocks capture.
+      val request = checkNotNull(restore.begin(session, 12L, "episode", null))
+      assertFalse(restore.canCapture(session))
+      restore.finish(request, session, true, {}, { "Fit" to -1f })
+      assertTrue(restore.canCapture(session))
+    }
+  }
+
+  @Test fun failedLookupsDoNotPublishDefaultsOrLoseTheRetry() {
+    val activity = File(src, "PlayerActivity.kt").readText()
+    val resume = activity.substringAfter("private fun resumeFramingRestore(")
+      .substringBefore("private fun attachToPlaybackSession(")
+    val failure = resume.substringAfter("catch (error: Exception)").substringBefore("finishFramingRestore(")
+    assertTrue(failure.contains("failedFramingRead = pending"))
+    assertTrue(failure.contains("return@launch"))
+    assertFalse(activity.contains("finishFramingRestore(framingRequest, null)"))
+
+    val session = videoSession()
+    val restore = MpvFramingRestore()
+    val request = checkNotNull(restore.begin(session, 12L, "episode", null))
+    restore.aspectEdited(session, "Crop" to -1f)
+    val retry = checkNotNull(restore.pendingFor(session))
+    assertSame(request, retry)
+    assertFalse(checkNotNull(restore.stateFor(session)).zoomKnown)
+    var restored = false
+    restore.finish(retry, session, true, { restored = true }, { error("lost aspect edit") })
+    assertTrue(restored)
+    assertTrue(restore.canCapture(session))
+  }
+
   @Test fun framingReadersAndModeChangesDoNotCreateUnrelatedWrites() {
     val activity = File(src, "PlayerActivity.kt").readText()
     val resume = activity.substringAfter("private fun resumeFramingRestore(")

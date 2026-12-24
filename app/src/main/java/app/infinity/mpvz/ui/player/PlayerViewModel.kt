@@ -6919,6 +6919,7 @@ class PlayerViewModel(
   fun setDynamicCrop(enabled: Boolean) {
     if (enabled == playerPreferences.dynamicCrop.get()) return
     if (!isNativeEngineActive() && !PlaybackStateSaveCoordinator.framingRestore.canCapture(PlaybackSession.state.value)) {
+      hostOrNull?.retryFailedFramingRead()
       showToast(appContext.getString(R.string.ui_loading_video_info))
       return
     }

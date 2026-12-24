@@ -39,7 +39,7 @@ internal class MpvFramingRestore {
   // A mode change captures both values together. READY only describes mpv,
   // not the asynchronous settings read. Service-only playback can have no read.
   fun canCapture(session: PlaybackSessionState): Boolean =
-    session.readyForCrop && stateFor(session)?.complete != false
+    session.readyForCrop && pendingFor(session) == null
 
   // A same-file renderer restart replays live settings instead of reading Room.
   // Publish both fields together, so a later edit cannot hide the other field.
