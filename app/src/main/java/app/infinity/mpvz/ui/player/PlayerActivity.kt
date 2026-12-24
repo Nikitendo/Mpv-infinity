@@ -733,6 +733,20 @@ class PlayerActivity :
 
   private var interpolationControlRequestGeneration = 0L
   private var mpvInterpolationRestartJob: Job? = null
+  private var deferredInterpolation: MpvFramingRestore.Request? = null
+
+  // Keep the latest preference for this load without holding a restart job
+  // open. An engine handoff must never have to join a database read.
+  override fun onMpvFramingChanged() {
+    val waiting = deferredInterpolation ?: return
+    val current = framingRestore.stateFor(PlaybackSession.state.value)
+    if (current != null && current.request === waiting && current.pending) return
+    deferredInterpolation = null
+    if (current != null && current.request === waiting && current.complete && ownsPlaybackSession()) {
+      requestMpvInterpolationRestart()
+    }
+  }
+
   private val mpvInterpolationNativeWork = MpvNativeWork()
   @Volatile private var mpvInterpolationReloadGeneration: Long? = null
   /** Last value chosen by the ambient presentation effect; Main-thread only. */
@@ -871,17 +885,10 @@ class PlayerActivity :
         }
         val session = PlaybackSession.state.value
         val item = session.currentItem ?: return@launch
-        // Never retire the load that still owns a pending settings read.
-        if (framingRestore.pendingFor(session) != null) {
+        // Completion re-enters this path and reads the latest preference pair.
+        deferredInterpolation = framingRestore.pendingFor(session)
+        if (deferredInterpolation != null) {
           retryFailedFramingRead()
-          val settled = withTimeoutOrNull(5_000L) {
-            while (ownsPlaybackSession() && framingRestore.pendingFor(PlaybackSession.state.value) != null) {
-              delay(50L)
-            }
-            true
-          }
-          if (!ownsPlaybackSession() || !PlaybackSession.isCurrentGeneration(session.generation)) return@launch
-          if (settled == true) continue // Re-read the latest interpolation preference and session.
           Toast.makeText(this@PlayerActivity, R.string.ui_loading_video_info, Toast.LENGTH_SHORT).show()
           return@launch
         }
@@ -2166,6 +2173,7 @@ class PlayerActivity :
           if (!isCurrentHandoffRequest()) return@collect
           mpvInterpolationRestartJob?.join()
           if (!isCurrentHandoffRequest()) return@collect
+          deferredInterpolation = null
           nativeInterpolationRestartJob?.join()
           if (!isCurrentHandoffRequest()) return@collect
           engineHandoffJob?.cancel()
@@ -5174,6 +5182,7 @@ class PlayerActivity :
     PlaybackActivityOwner.beginRequest(playbackOwnerToken) {
       mediaRequestGeneration++
       pendingInitialM3uExpansion = false
+      deferredInterpolation = null
       mpvAspectLoadRequestGeneration.clear()
       glassMediaGeneration++
       manualOrientationOverride = false
@@ -5183,6 +5192,7 @@ class PlayerActivity :
     userAspectChangeGeneration++
     if (activeEngineMode == PlaybackEngineMode.MPV && ownsPlaybackSession()) {
       framingRestore.aspectEdited(PlaybackSession.state.value, viewModel.aspectForPersistence())
+      onMpvFramingChanged()
     }
     val visiblePlaybackGeneration =
       visibleMediaPlaybackGeneration.takeIf { it != Long.MIN_VALUE } ?: PlaybackSession.state.value.generation
@@ -9062,6 +9072,7 @@ class PlayerActivity :
         viewModel.aspectForPersistence()
       },
     )
+    onMpvFramingChanged()
   }
 
   /**

@@ -2269,7 +2269,10 @@ class PlayerViewModel(
 
   private fun noteZoomEdit() {
     zoomRevision++
-    if (!isNativeEngineActive()) PlaybackStateSaveCoordinator.framingRestore.zoomEdited(PlaybackSession.state.value)
+    if (!isNativeEngineActive()) {
+      PlaybackStateSaveCoordinator.framingRestore.zoomEdited(PlaybackSession.state.value)
+      hostOrNull?.onMpvFramingChanged()
+    }
   }
 
   val videoAspect: StateFlow<VideoAspect> = _videoAspect.asStateFlow()

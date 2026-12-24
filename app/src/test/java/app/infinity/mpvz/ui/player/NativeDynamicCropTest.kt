@@ -408,8 +408,9 @@ class NativeDynamicCropTest {
     val resume = activity.substringAfter("private fun resumeFramingRestore(")
       .substringBefore("private fun attachToPlaybackSession(")
     val failure = resume.substringAfter("catch (error: Exception)").substringBefore("finishFramingRestore(")
-    assertTrue(failure.contains("failedFramingRead = pending"))
-    assertTrue(failure.contains("return@launch"))
+    val armed = failure.indexOf("failedFramingRead = pending")
+    val exit = failure.indexOf("return@launch")
+    assertTrue("A failed read must arm retry before returning", armed >= 0 && armed < exit)
     assertFalse(activity.contains("finishFramingRestore(framingRequest, null)"))
 
     val session = videoSession()

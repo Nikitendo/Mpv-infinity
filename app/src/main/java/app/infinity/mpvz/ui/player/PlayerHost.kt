@@ -119,6 +119,8 @@ interface PlayerHost {
 
   fun retryFailedFramingRead() {}
 
+  fun onMpvFramingChanged() {}
+
   fun nativeSetVideoAspect(aspect: VideoAspect) {}
 
   fun nativeSetCustomAspectRatio(ratio: Double) {}
