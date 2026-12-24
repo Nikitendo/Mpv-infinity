@@ -4960,37 +4960,30 @@ class PlayerActivity :
     return saved.stableId == item.stableId || saved.originalUri == item.originalUri
   }
 
-  private val zoomRestore get() = PlaybackStateSaveCoordinator.zoomRestore
+  private val framingRestore get() = PlaybackStateSaveCoordinator.framingRestore
 
-  private fun finishZoomRestore(request: MpvZoomRestore.Request?, value: Float?) {
-    if (request == null || activeEngineMode != PlaybackEngineMode.MPV) return
-    zoomRestore.finish(request, PlaybackSession.state.value, ownsPlaybackSession()) {
-      viewModel.restoreVideoZoom(value ?: playerPreferences.defaultVideoZoom.get())
+  // Only repeat the database read for an unfinished restore. A zoom gesture
+  // must not suppress a pending aspect, or an aspect choice suppress zoom.
+  private fun resumeFramingRestore(generation: Long, mediaId: String) {
+    if (activeEngineMode != PlaybackEngineMode.MPV || !ownsPlaybackSession()) return
+    val current = PlaybackSession.state.value
+    if (!current.hasActiveItem(generation, mediaId)) return
+    val framing = framingRestore.stateFor(current) ?: return
+    framing.aspect?.let { (name, ratio) ->
+      viewModel.restoreVideoAspect(name, ratio, showUpdate = false)
     }
-  }
-
-  // A notification can replace the screen while the original database read is
-  // suspended. Only repeat that read for an unfinished restore, never replay tracks.
-  private fun resumeZoomRestore(session: PlaybackSessionState) {
-    val pending = zoomRestore.pendingFor(session) ?: return
+    if (!framing.pending) return
+    val pending = framing.request
     lifecycleScope.launch {
       val saved = try {
         withContext(Dispatchers.IO) { resolvePlaybackState(pending.mediaId, pending.legacyId) }
       } catch (cancelled: CancellationException) {
         throw cancelled
       } catch (error: Exception) {
-        Log.w(TAG, "Cannot resume video zoom restore", error)
+        Log.w(TAG, "Cannot resume video framing restore", error)
         null
       }
-      if (!ownsPlaybackSession() || activeEngineMode != PlaybackEngineMode.MPV ||
-        zoomRestore.pendingFor(PlaybackSession.state.value) !== pending
-      ) return@launch
-      finishZoomRestore(pending, saved?.videoZoom)
-      if (saved != null && playerPreferences.rememberVideoAspectPerVideo.get() &&
-        shouldApplyMpvAspectRestoreForLoad(pending.generation)
-      ) {
-        viewModel.restoreVideoAspect(saved.videoAspect, saved.customAspectRatio, showUpdate = false)
-      }
+      finishFramingRestore(pending, saved)
     }
   }
 
@@ -5045,9 +5038,8 @@ class PlayerActivity :
     setIntent(mediaIntent)
 
     if (!isReady) viewModel.onVideoLoadStarted()
-    if (!viewModel.adoptMpvCropZoom(sessionState.generation, currentItem.stableId)) {
-      resumeZoomRestore(sessionState)
-    }
+    viewModel.adoptMpvCropZoom(sessionState.generation, currentItem.stableId)
+    resumeFramingRestore(sessionState.generation, currentItem.stableId)
     if (isReady) {
       viewModel.onVideoLoadCompleted()
     } else {
@@ -5155,6 +5147,9 @@ class PlayerActivity :
 
   internal fun noteUserAspectChange() {
     userAspectChangeGeneration++
+    if (activeEngineMode == PlaybackEngineMode.MPV && ownsPlaybackSession()) {
+      framingRestore.aspectEdited(PlaybackSession.state.value, viewModel.aspectForPersistence())
+    }
     val visiblePlaybackGeneration =
       visibleMediaPlaybackGeneration.takeIf { it != Long.MIN_VALUE } ?: PlaybackSession.state.value.generation
     val visibleRequestGeneration = requestGenerationForUserAspectChange(
@@ -7743,8 +7738,9 @@ class PlayerActivity :
     val loadedMediaIdentifier = mediaIdentifier
     // A notification can attach to a replacement core before FILE_LOADED.
     // Preserve its live handoff while still restoring tracks and position.
-    val keepSessionFraming = mpvInterpolationReloadGeneration != loadGeneration &&
+    if (mpvInterpolationReloadGeneration != loadGeneration) {
       viewModel.adoptMpvCropZoom(loadGeneration, loadedMediaIdentifier)
+    }
     val loadedLegacyIdentifier = legacyMediaIdentifier
     val loadedIntent = Intent(intent)
     val loadedPlaylistIndex = playlistIndex
@@ -7755,10 +7751,10 @@ class PlayerActivity :
       activeSaveMediaIdentifier = loadedMediaIdentifier
     }
     val audioPlayback = isAudioPlaybackState(loadedMediaIdentifier)
-    val zoomRequest = if (audioPlayback || keepSessionFraming || mpvInterpolationReloadGeneration == loadGeneration) {
+    val framingRequest = if (audioPlayback || mpvInterpolationReloadGeneration == loadGeneration) {
       null
     } else {
-      zoomRestore.begin(PlaybackSession.state.value, loadGeneration, loadedMediaIdentifier, loadedLegacyIdentifier)
+      framingRestore.begin(PlaybackSession.state.value, loadGeneration, loadedMediaIdentifier, loadedLegacyIdentifier)
     }
     currentUri?.let { viewModel.calculateVideoHash(it) }
 
@@ -7783,8 +7779,7 @@ class PlayerActivity :
               loadVideoPlaybackState(
                 identifier = loadedMediaIdentifier,
                 legacyIdentifier = loadedLegacyIdentifier,
-                keepSessionFraming = keepSessionFraming,
-                zoomRequest = zoomRequest,
+                framingRequest = framingRequest,
                 loadGeneration = loadGeneration,
                 positionRestoreOverride = positionRestoreOverride,
                 initialPositionApplied = initialPositionApplied,
@@ -8341,6 +8336,8 @@ class PlayerActivity :
       val expectedFallbackDuration = viewModel.duration ?: 0
       val cropActive = viewModel.dynamicCropApplies()
       val zoomRevision = viewModel.zoomRevision
+      val framing = framingRestore.stateFor(sessionState)
+      val aspectRevision = userAspectChangeGeneration
       val expectedVideoZoom = if (cropActive) viewModel.manualCropZoom else viewModel.videoZoom.value
       val (expectedVideoAspect, expectedCustomAspectRatio) = viewModel.aspectForPersistence()
       val expectedSubtitleState = viewModel.snapshotExternalSubtitleState() ?: return
@@ -8369,6 +8366,7 @@ class PlayerActivity :
               fallbackPosition = expectedFallbackPosition,
               fallbackDuration = expectedFallbackDuration,
               cropActive = cropActive,
+              framing = framing,
               fallbackVideoZoom = expectedVideoZoom,
               videoAspect = expectedVideoAspect,
               customAspectRatio = expectedCustomAspectRatio,
@@ -8390,6 +8388,8 @@ class PlayerActivity :
               currentState.activeGeneration == expectedActiveGeneration &&
               currentSaveId == expectedSaveId &&
               viewModel.zoomRevision == zoomRevision &&
+              userAspectChangeGeneration == aspectRevision &&
+              framingRestore.stateFor(currentState) === framing &&
               viewModel.dynamicCropApplies() == cropActive &&
               viewModel.isExternalSubtitleStateStable(expectedSubtitleState.revision)
             ) {
@@ -8571,6 +8571,7 @@ class PlayerActivity :
     fallbackPosition: Int,
     fallbackDuration: Int,
     cropActive: Boolean,
+    framing: MpvFramingRestore.State?,
     fallbackVideoZoom: Float?,
     videoAspect: String,
     customAspectRatio: Float,
@@ -8588,7 +8589,6 @@ class PlayerActivity :
     ) {
       return null
     }
-    val restoringZoom = zoomRestore.pendingFor(beforeState) != null
     val mpvPosition = readMpvIntSecondsOrNull("time-pos")
     fun mpvDouble(property: String): Double? =
       runCatching { PlaybackSession.getPropertyDouble(property) }.getOrNull()
@@ -8662,11 +8662,11 @@ class PlayerActivity :
       playbackSettingsAreKnown = speed != null && zoom != null,
       playbackSpeed = speed ?: DEFAULT_PLAYBACK_SPEED,
       videoZoom = when {
-        restoringZoom -> null
+        framing?.zoomKnown == false -> null
         cropActive -> fallbackVideoZoom
         else -> zoom?.toFloat() ?: fallbackVideoZoom
       },
-      videoPresentationIsKnown = !restoringZoom,
+      videoPresentationIsKnown = framing == null || framing.aspect != null,
       videoAspect = videoAspect,
       customAspectRatio = customAspectRatio,
       sid = sid ?: -1,
@@ -8714,7 +8714,7 @@ class PlayerActivity :
       } else {
         0L
       }
-    val restoringZoom = !nativeEngineActive && zoomRestore.pendingFor(PlaybackSession.state.value) != null
+    val framing = if (nativeEngineActive) null else framingRestore.stateFor(PlaybackSession.state.value)
     val mpvPosition = if (nativeEngineActive) null else readMpvIntSecondsOrNull("time-pos")
     fun mpvDouble(property: String): Double? =
       if (nativeEngineActive) null else runCatching { PlaybackSession.getPropertyDouble(property) }.getOrNull()
@@ -8762,11 +8762,11 @@ class PlayerActivity :
       playbackSettingsAreKnown = if (nativeEngineActive) nativePositionIsKnown else speed != null && zoom != null,
       playbackSpeed = if (nativeEngineActive) nativePlaybackSpeed().toDouble() else speed ?: DEFAULT_PLAYBACK_SPEED,
       videoZoom = when {
-        restoringZoom -> null
+        framing?.zoomKnown == false -> null
         viewModel.dynamicCropApplies() -> viewModel.manualCropZoom
         else -> zoom?.toFloat() ?: viewModel.videoZoom.value
       },
-      videoPresentationIsKnown = !restoringZoom,
+      videoPresentationIsKnown = framing == null || framing.aspect != null,
       videoAspect = persistedAspect.first,
       customAspectRatio = persistedAspect.second,
       sid = sid ?: -1,
@@ -8960,8 +8960,7 @@ class PlayerActivity :
   private suspend fun loadVideoPlaybackState(
     identifier: String,
     legacyIdentifier: String?,
-    keepSessionFraming: Boolean,
-    zoomRequest: MpvZoomRestore.Request?,
+    framingRequest: MpvFramingRestore.Request?,
     loadGeneration: Long,
     positionRestoreOverride: PlaybackPositionRestoreOverride?,
     initialPositionApplied: Boolean,
@@ -8992,16 +8991,7 @@ class PlayerActivity :
 
       withContext(Dispatchers.Main.immediate) {
         if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return@withContext
-        if (keepSessionFraming || !ownsPlaybackSession()) return@withContext
-        finishZoomRestore(zoomRequest, state?.videoZoom)
-        restorePerVideoAspectIfCurrent(
-          hasSavedState = state != null,
-          rememberVideoAspectPerVideo = playerPreferences.rememberVideoAspectPerVideo.get(),
-          loadGenerationIsCurrent = { shouldApplyMpvAspectRestoreForLoad(loadGeneration) },
-        ) {
-          val savedState = requireNotNull(state)
-          viewModel.restoreVideoAspect(savedState.videoAspect, savedState.customAspectRatio, showUpdate = false)
-        }
+        finishFramingRestore(framingRequest, state)
       }
 
       withContext(Dispatchers.Main) {
@@ -9013,9 +9003,28 @@ class PlayerActivity :
     }.getOrElse { error ->
       if (error is CancellationException) throw error
       Log.e(TAG, "Error loading playback state", error)
-      withContext(Dispatchers.Main.immediate) { finishZoomRestore(zoomRequest, null) }
+      withContext(Dispatchers.Main.immediate) { finishFramingRestore(framingRequest, null) }
       false
     }
+  }
+
+  private fun finishFramingRestore(request: MpvFramingRestore.Request?, state: PlaybackStateEntity?) {
+    if (request == null || activeEngineMode != PlaybackEngineMode.MPV) return
+    val loadGeneration = request.generation
+    framingRestore.finish(request, PlaybackSession.state.value, ownsPlaybackSession(),
+      restoreZoom = { viewModel.restoreVideoZoom(state?.videoZoom ?: playerPreferences.defaultVideoZoom.get()) },
+      restoreAspect = {
+        restorePerVideoAspectIfCurrent(
+          hasSavedState = state != null,
+          rememberVideoAspectPerVideo = playerPreferences.rememberVideoAspectPerVideo.get(),
+          loadGenerationIsCurrent = { shouldApplyMpvAspectRestoreForLoad(loadGeneration) },
+        ) {
+          val savedState = requireNotNull(state)
+          viewModel.restoreVideoAspect(savedState.videoAspect, savedState.customAspectRatio, showUpdate = false)
+        }
+        viewModel.aspectForPersistence()
+      },
+    )
   }
 
   /**

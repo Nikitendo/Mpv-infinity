@@ -57,20 +57,22 @@ class MpvAspectContractTest {
       "if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return@runCatching false",
       applyStateCall,
     )
-    val aspectGate = loadVideoPlaybackState.indexOf("restorePerVideoAspectIfCurrent(", applyStateCall)
+    val finishCall = loadVideoPlaybackState.indexOf("finishFramingRestore(framingRequest, state)", applyStateCall)
+    val finishHelper = loadVideoPlaybackState.indexOf("private fun finishFramingRestore(", finishCall)
+    val aspectGate = loadVideoPlaybackState.indexOf("restorePerVideoAspectIfCurrent(", finishHelper)
     val aspectRestore = loadVideoPlaybackState.indexOf(
       "viewModel.restoreVideoAspect(savedState.videoAspect, savedState.customAspectRatio, showUpdate = false)",
       aspectGate,
     )
-    val mainThreadGate = loadVideoPlaybackState.lastIndexOf("withContext(Dispatchers.Main.immediate)", aspectGate)
-    val nextSuspension = loadVideoPlaybackState.indexOf("withContext(Dispatchers.Main)", aspectRestore)
+    val mainThreadGate = loadVideoPlaybackState.lastIndexOf("withContext(Dispatchers.Main.immediate)", finishCall)
+    val nextSuspension = loadVideoPlaybackState.indexOf("withContext(Dispatchers.Main)", finishCall)
 
     assertTrue(applyStateCall >= 0)
     assertTrue(generationCheck > applyStateCall)
-    assertTrue(aspectGate > generationCheck)
-    assertTrue(aspectRestore > aspectGate)
-    assertTrue(mainThreadGate >= 0 && mainThreadGate < aspectGate)
-    assertTrue(nextSuspension > aspectRestore)
+    assertTrue(mainThreadGate > generationCheck && mainThreadGate < finishCall)
+    assertTrue(nextSuspension > finishCall && finishHelper > nextSuspension)
+    assertTrue(aspectGate > finishHelper && aspectRestore > aspectGate)
+    assertTrue(loadVideoPlaybackState.substring(finishHelper, aspectGate).contains("ownsPlaybackSession()"))
     assertTrue(loadVideoPlaybackState.contains("hasSavedState = state != null"))
     assertTrue(loadVideoPlaybackState.contains("rememberVideoAspectPerVideo = playerPreferences.rememberVideoAspectPerVideo.get()"))
     assertTrue(loadVideoPlaybackState.contains("loadGenerationIsCurrent = { shouldApplyMpvAspectRestoreForLoad(loadGeneration) }"))

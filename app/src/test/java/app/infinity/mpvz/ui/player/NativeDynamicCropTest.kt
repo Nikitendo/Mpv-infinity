@@ -302,50 +302,71 @@ class NativeDynamicCropTest {
   @Test fun aReplacementScreenCanCompleteTheSameRestoreExactlyOnce() {
     for (phase in listOf(PlaybackPhase.LOADING, PlaybackPhase.READY, PlaybackPhase.BACKGROUND)) {
       for (saved in listOf(0f, 0.75f, null)) {
-        val restore = MpvZoomRestore()
+        val restore = MpvFramingRestore()
         val session = videoSession(phase)
         val old = checkNotNull(restore.begin(session, 12L, "episode", "legacy"))
         val applied = mutableListOf<Float>()
-        restore.finish(old, session, ownsSession = false) { fail("old owner wrote zoom") }
+        val savedAspect = "Fit" to 1.85f
+        restore.finish(old, session, false, { fail("old owner wrote zoom") }, { error("old owner wrote aspect") })
         val successor = checkNotNull(restore.pendingFor(videoSession()))
         assertSame(old, successor)
         assertEquals("legacy", successor.legacyId)
-        restore.finish(successor, videoSession(), true) { applied += saved ?: 0.2f }
-        restore.finish(old, videoSession(), true) { fail("duplicate restore") }
+        restore.finish(successor, videoSession(), true, { applied += saved ?: 0.2f }, { savedAspect })
+        restore.finish(old, videoSession(), true, { fail("duplicate zoom") }, { error("duplicate aspect") })
         assertNull(restore.pendingFor(session))
         assertNull(restore.begin(session, 12L, "episode", null))
+        assertEquals(savedAspect, restore.stateFor(session)?.aspect)
         assertEquals(listOf(saved ?: 0.2f), applied)
       }
     }
   }
 
-  @Test fun aGestureBeforeOrDuringTheReadWinsEvenAfterHandoff() {
-    val session = videoSession()
-    val restore = MpvZoomRestore()
-    restore.edited(session)
-    assertNull(restore.begin(session, 12L, "episode", null))
-    val next = session.copy(generation = 13L, activeGeneration = 13L)
-    val old = checkNotNull(restore.begin(next, 13L, "episode", null))
-    val successor = checkNotNull(restore.pendingFor(next))
-    restore.edited(next)
-    for (request in listOf(old, successor)) {
-      restore.finish(request, next, true) { fail("overwrote a gesture") }
+  @Test fun zoomAndAspectEditsSurviveIndependentlyBeforeDuringAndAfterHandoff() {
+    val outgoing = videoSession(PlaybackPhase.LOADING)
+    val successor = videoSession()
+    val manual = "Crop" to -1f
+    val saved = "Fit" to 1.85f
+    // 0 before FILE_LOADED, 1 during the read, 2 on the successor, 3 no edit.
+    for (zoomAt in 0..3) for (aspectAt in 0..3) {
+      val restore = MpvFramingRestore()
+      fun edits(at: Int, session: PlaybackSessionState) {
+        if (at == zoomAt) restore.zoomEdited(session)
+        if (at == aspectAt) restore.aspectEdited(session, manual)
+      }
+      edits(0, outgoing)
+      restore.begin(outgoing, 12L, "episode", "legacy")
+      edits(1, outgoing)
+      val state = checkNotNull(restore.stateFor(successor))
+      assertEquals(zoomAt <= 1, state.zoomKnown)
+      assertEquals(if (aspectAt <= 1) manual else null, state.aspect)
+      val ticket = restore.pendingFor(successor)
+      edits(2, successor)
+      var zoomWrites = 0
+      var aspectWrites = 0
+      if (ticket != null) {
+        restore.finish(ticket, successor, true, { zoomWrites++ }, { aspectWrites++; saved })
+      }
+      assertEquals(if (zoomAt == 3) 1 else 0, zoomWrites)
+      assertEquals(if (aspectAt == 3) 1 else 0, aspectWrites)
+      val finished = checkNotNull(restore.stateFor(successor))
+      assertTrue(finished.zoomKnown)
+      assertEquals(if (aspectAt == 3) saved else manual, finished.aspect)
+      assertNull(restore.pendingFor(successor))
     }
-    assertNull(restore.pendingFor(next))
   }
 
-  @Test fun differentItemsAndRetiredGenerationsCannotConsumeAPendingZoom() {
+  @Test fun differentItemsAndRetiredGenerationsCannotConsumeAPendingRestore() {
     val session = videoSession()
-    val restore = MpvZoomRestore()
+    val restore = MpvFramingRestore()
     val old = checkNotNull(restore.begin(session, 12L, "episode", null))
     val next = session.copy(generation = 13L, activeGeneration = 13L)
     for (other in listOf(next, session.copy(activeGeneration = 0L),
       session.copy(currentItem = PlaybackItem("other", "file:///other.mkv")))) {
       assertNull(restore.pendingFor(other))
-      restore.finish(old, other, true) { fail("restored a different video") }
+      restore.finish(old, other, true, { fail("wrong zoom") }, { error("wrong aspect") })
     }
     val fresh = checkNotNull(restore.begin(next, 13L, "episode", null))
-    restore.finish(old, session, true) { fail("stale callback") }
+    restore.finish(old, session, true, { fail("stale zoom") }, { error("stale aspect") })
     assertSame(fresh, restore.pendingFor(next))
   }
 

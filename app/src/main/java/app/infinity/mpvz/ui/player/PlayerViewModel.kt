@@ -2269,7 +2269,7 @@ class PlayerViewModel(
 
   private fun noteZoomEdit() {
     zoomRevision++
-    if (!isNativeEngineActive()) PlaybackStateSaveCoordinator.zoomRestore.edited(PlaybackSession.state.value)
+    if (!isNativeEngineActive()) PlaybackStateSaveCoordinator.framingRestore.zoomEdited(PlaybackSession.state.value)
   }
 
   val videoAspect: StateFlow<VideoAspect> = _videoAspect.asStateFlow()
@@ -3089,17 +3089,18 @@ class PlayerViewModel(
 
   // A fresh Activity can join a running session without loading the file again.
   // A replacement core may be READY before the outgoing screen replayed zoom.
-  internal fun adoptMpvCropZoom(generation: Long, mediaId: String): Boolean {
-    if (isNativeEngineActive() || !dynamicCropApplies()) return false
+  internal fun adoptMpvCropZoom(generation: Long, mediaId: String) {
+    if (isNativeEngineActive() || !dynamicCropApplies()) return
     val session = PlaybackSession.state.value
-    if (!session.hasActiveItem(generation, mediaId)) return false
+    if (!session.hasActiveItem(generation, mediaId)) return
     val saved = PlaybackStateSaveCoordinator.activeCropZoom(session, generation, mediaId)
     // A ready reattachment can skip the normal new-item reset.
     manualCropZoom = saved?.zoom
     savedManualAspect = saved?.manualAspect
-    if (saved == null) return false
+    if (saved == null) return
+    PlaybackStateSaveCoordinator.framingRestore.zoomEdited(session)
+    saved.manualAspect?.let { PlaybackStateSaveCoordinator.framingRestore.aspectEdited(session, it) }
     applyVideoZoom(saved.visibleZoom)
-    return true
   }
 
   internal fun onMpvReloadReady() {

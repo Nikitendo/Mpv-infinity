@@ -16,44 +16,74 @@ import kotlinx.coroutines.sync.withLock
  * the restore. Background saves can check whether a renderer read is premature.
  * No Activity, renderer or database job is retained across a handoff.
  */
-internal class MpvZoomRestore {
+internal class MpvFramingRestore {
   class Request(val generation: Long, val mediaId: String, val legacyId: String?)
 
-  @Volatile private var pending: Request? = null
-  private var settledGeneration = 0L
-  private var settledId: String? = null
+  // The request identifies the load, not a particular Activity or a particular
+  // revision of the user's choices. A zoom edit settles only zoom and vice versa.
+  data class State(
+    val request: Request,
+    val started: Boolean = false,
+    val zoomKnown: Boolean = false,
+    val aspect: Pair<String, Float>? = null,
+  ) {
+    val pending get() = started && (!zoomKnown || aspect == null)
+  }
+
+  @Volatile private var current: State? = null
+
+  fun stateFor(session: PlaybackSessionState): State? =
+    current?.takeIf { session.hasActiveItem(it.request.generation, it.request.mediaId) }
+
+  fun pendingFor(session: PlaybackSessionState): Request? =
+    stateFor(session)?.takeIf { it.pending }?.request
 
   fun begin(session: PlaybackSessionState, generation: Long, id: String, legacyId: String?): Request? {
     if (!session.hasActiveItem(generation, id)) return null
-    if (generation == settledGeneration && id == settledId) return null
-    return pendingFor(session) ?: Request(generation, id, legacyId).also { pending = it }
+    val previous = stateFor(session)
+    if (previous?.started != true) {
+      current = State(Request(generation, id, legacyId), started = true,
+        zoomKnown = previous?.zoomKnown == true, aspect = previous?.aspect)
+    }
+    return pendingFor(session)
   }
 
-  fun pendingFor(session: PlaybackSessionState): Request? =
-    pending?.takeIf { session.hasActiveItem(it.generation, it.mediaId) }
-
-  fun edited(session: PlaybackSessionState) {
-    val id = session.currentItem?.stableId ?: return
-    if (!session.hasActiveItem(session.generation, id)) return
-    settle(session.generation, id)
+  // A gesture can arrive before FILE_LOADED is dispatched to the screen.
+  private fun forEdit(session: PlaybackSessionState): State? {
+    val id = session.currentItem?.stableId ?: return null
+    if (!session.hasActiveItem(session.generation, id)) return null
+    return stateFor(session) ?: State(Request(session.generation, id, null))
   }
 
-  fun finish(request: Request, session: PlaybackSessionState, ownsSession: Boolean, apply: () -> Unit) {
-    if (!ownsSession || pendingFor(session) !== request) return
-    apply()
-    if (pending === request) settle(request.generation, request.mediaId)
+  fun zoomEdited(session: PlaybackSessionState) {
+    val state = forEdit(session) ?: return
+    if (!state.zoomKnown) current = state.copy(zoomKnown = true)
   }
 
-  private fun settle(generation: Long, id: String) {
-    settledGeneration = generation
-    settledId = id
-    pending = null
+  fun aspectEdited(session: PlaybackSessionState, aspect: Pair<String, Float>) {
+    val state = forEdit(session) ?: return
+    current = state.copy(aspect = aspect)
+  }
+
+  fun finish(
+    request: Request,
+    session: PlaybackSessionState,
+    ownsSession: Boolean,
+    restoreZoom: () -> Unit,
+    restoreAspect: () -> Pair<String, Float>,
+  ) {
+    if (!ownsSession) return
+    val state = stateFor(session) ?: return
+    if (!state.pending || state.request !== request) return
+    if (!state.zoomKnown) restoreZoom()
+    val aspect = state.aspect ?: restoreAspect()
+    if (current === state) current = state.copy(zoomKnown = true, aspect = aspect)
   }
 }
 
 /** Serializes playback-state writes and prevents an older capture overwriting a newer one. */
 internal object PlaybackStateSaveCoordinator {
-  val zoomRestore = MpvZoomRestore()
+  val framingRestore = MpvFramingRestore()
 
   // Only the current MPV item needs a handoff. Readers verify both identity and generation.
   private val cropZoom = AtomicReference<ManualCropZoom?>()

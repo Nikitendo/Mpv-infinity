@@ -3504,7 +3504,7 @@ class MediaPlaybackService :
     val speed = nullableDouble("speed")
     val zoomSession = PlaybackSession.state.value
     val generation = zoomSession.activeGeneration
-    val restoringZoom = PlaybackStateSaveCoordinator.zoomRestore.pendingFor(zoomSession) != null
+    val restoringZoom = PlaybackStateSaveCoordinator.framingRestore.stateFor(zoomSession)?.zoomKnown == false
     val zoom = nullableDouble("video-zoom")
     val sid = nullableTrack("sid")
     val secondarySid = nullableTrack("secondary-sid")
