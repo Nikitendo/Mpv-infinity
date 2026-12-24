@@ -29,6 +29,9 @@ class PlaybackStateSaveCoordinatorTest {
       for (saved in listOf(parked, parked.copy(visibleZoom = 0.75f))) {
         coordinator.manualCropZoom = saved
         assertEquals(saved, coordinator.activeCropZoom(session, 9L, "episode"))
+        val seeking = session.copy(phase = PlaybackPhase.LOADING)
+        assertEquals(saved, coordinator.activeCropZoom(seeking, 9L, "episode"))
+        assertEquals(null, coordinator.activeCropZoom(seeking.copy(activeGeneration = 0L), 9L, "episode"))
         assertEquals(null, coordinator.activeCropZoom(session.copy(activeGeneration = 8L), 9L, "episode"))
         assertEquals(null, coordinator.activeCropZoom(session.copy(generation = 10L), 9L, "episode"))
         assertEquals(null, coordinator.activeCropZoom(session.copy(currentItem = null), 9L, "episode"))

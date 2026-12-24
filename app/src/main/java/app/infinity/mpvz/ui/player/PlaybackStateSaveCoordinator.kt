@@ -11,8 +11,50 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+/**
+ * One mpv load can outlive its Activity. Only Main starts, edits or completes
+ * the restore. Background saves can check whether a renderer read is premature.
+ * No Activity, renderer or database job is retained across a handoff.
+ */
+internal class MpvZoomRestore {
+  class Request(val generation: Long, val mediaId: String, val legacyId: String?)
+
+  @Volatile private var pending: Request? = null
+  private var settledGeneration = 0L
+  private var settledId: String? = null
+
+  fun begin(session: PlaybackSessionState, generation: Long, id: String, legacyId: String?): Request? {
+    if (!session.hasActiveItem(generation, id)) return null
+    if (generation == settledGeneration && id == settledId) return null
+    return pendingFor(session) ?: Request(generation, id, legacyId).also { pending = it }
+  }
+
+  fun pendingFor(session: PlaybackSessionState): Request? =
+    pending?.takeIf { session.hasActiveItem(it.generation, it.mediaId) }
+
+  fun edited(session: PlaybackSessionState) {
+    val id = session.currentItem?.stableId ?: return
+    if (!session.hasActiveItem(session.generation, id)) return
+    settle(session.generation, id)
+  }
+
+  fun finish(request: Request, session: PlaybackSessionState, ownsSession: Boolean, apply: () -> Unit) {
+    if (!ownsSession || pendingFor(session) !== request) return
+    apply()
+    if (pending === request) settle(request.generation, request.mediaId)
+  }
+
+  private fun settle(generation: Long, id: String) {
+    settledGeneration = generation
+    settledId = id
+    pending = null
+  }
+}
+
 /** Serializes playback-state writes and prevents an older capture overwriting a newer one. */
 internal object PlaybackStateSaveCoordinator {
+  val zoomRestore = MpvZoomRestore()
+
   // Only the current MPV item needs a handoff. Readers verify both identity and generation.
   private val cropZoom = AtomicReference<ManualCropZoom?>()
   var manualCropZoom: ManualCropZoom?
@@ -20,9 +62,7 @@ internal object PlaybackStateSaveCoordinator {
     set(value) = cropZoom.set(value)
 
   fun activeCropZoom(session: PlaybackSessionState, generation: Long, mediaId: String): ManualCropZoom? {
-    if (generation != session.activeGeneration || generation != session.generation ||
-      session.currentItem?.stableId != mediaId
-    ) return null
+    if (!session.hasActiveItem(generation, mediaId)) return null
     return matchingCropZoom(generation, mediaId, manualCropZoom)
   }
 

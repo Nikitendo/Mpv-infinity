@@ -284,17 +284,69 @@ class NativeDynamicCropTest {
     }
   }
 
-  @Test fun bothMpvZoomRestorePathsRespectGesturesDuringTheDatabaseRead() {
-    val activity = File(src, "PlayerActivity.kt").readText()
-    val loaded = activity.substringAfter("private fun handleFileLoaded(loadGeneration: Long)")
-      .substringBefore("// Save to recently played")
-    val capture = loaded.indexOf("val zoomRevisionAtLoad = viewModel.zoomRevision")
-    assertTrue(capture >= 0 && capture < loaded.indexOf("loadVideoPlaybackState("))
-    val fallback = loaded.substringAfter("if (!audioPlayback && !hasState && !keepSessionFraming)", "")
-    assertTrue(fallback.substringBefore("viewModel.restoreVideoZoom(").contains("viewModel.zoomRevision == zoomRevisionAtLoad"))
-    val restore = activity.substringAfter("private suspend fun loadVideoPlaybackState(")
-      .substringAfter("val state = resolvePlaybackState(", "").substringBefore("viewModel.restoreVideoZoom(state.videoZoom)")
-    assertTrue(restore.contains("viewModel.zoomRevision == zoomRevisionAtLoad"))
+  private fun videoSession(phase: PlaybackPhase = PlaybackPhase.READY) = PlaybackSessionState(
+    generation = 12L, activeGeneration = 12L, phase = phase,
+    currentItem = PlaybackItem("episode", "file:///episode.mkv"),
+  )
+
+  @Test fun pendingSeekAllowsHandoffWithoutEnablingTheCropSwitch() {
+    val loading = videoSession(PlaybackPhase.LOADING)
+    assertFalse(loading.readyForCrop)
+    assertTrue(loading.hasActiveItem(12L, "episode"))
+    assertFalse(loading.hasActiveItem(12L, "other"))
+    assertFalse(loading.copy(activeGeneration = 0L).hasActiveItem(12L, "episode"))
+    assertFalse(loading.copy(phase = PlaybackPhase.STOPPING).hasActiveItem(12L, "episode"))
+    assertTrue(videoSession().readyForCrop)
+  }
+
+  @Test fun aReplacementScreenCanCompleteTheSameRestoreExactlyOnce() {
+    for (phase in listOf(PlaybackPhase.LOADING, PlaybackPhase.READY, PlaybackPhase.BACKGROUND)) {
+      for (saved in listOf(0f, 0.75f, null)) {
+        val restore = MpvZoomRestore()
+        val session = videoSession(phase)
+        val old = checkNotNull(restore.begin(session, 12L, "episode", "legacy"))
+        val applied = mutableListOf<Float>()
+        restore.finish(old, session, ownsSession = false) { fail("old owner wrote zoom") }
+        val successor = checkNotNull(restore.pendingFor(videoSession()))
+        assertSame(old, successor)
+        assertEquals("legacy", successor.legacyId)
+        restore.finish(successor, videoSession(), true) { applied += saved ?: 0.2f }
+        restore.finish(old, videoSession(), true) { fail("duplicate restore") }
+        assertNull(restore.pendingFor(session))
+        assertNull(restore.begin(session, 12L, "episode", null))
+        assertEquals(listOf(saved ?: 0.2f), applied)
+      }
+    }
+  }
+
+  @Test fun aGestureBeforeOrDuringTheReadWinsEvenAfterHandoff() {
+    val session = videoSession()
+    val restore = MpvZoomRestore()
+    restore.edited(session)
+    assertNull(restore.begin(session, 12L, "episode", null))
+    val next = session.copy(generation = 13L, activeGeneration = 13L)
+    val old = checkNotNull(restore.begin(next, 13L, "episode", null))
+    val successor = checkNotNull(restore.pendingFor(next))
+    restore.edited(next)
+    for (request in listOf(old, successor)) {
+      restore.finish(request, next, true) { fail("overwrote a gesture") }
+    }
+    assertNull(restore.pendingFor(next))
+  }
+
+  @Test fun differentItemsAndRetiredGenerationsCannotConsumeAPendingZoom() {
+    val session = videoSession()
+    val restore = MpvZoomRestore()
+    val old = checkNotNull(restore.begin(session, 12L, "episode", null))
+    val next = session.copy(generation = 13L, activeGeneration = 13L)
+    for (other in listOf(next, session.copy(activeGeneration = 0L),
+      session.copy(currentItem = PlaybackItem("other", "file:///other.mkv")))) {
+      assertNull(restore.pendingFor(other))
+      restore.finish(old, other, true) { fail("restored a different video") }
+    }
+    val fresh = checkNotNull(restore.begin(next, 13L, "episode", null))
+    restore.finish(old, session, true) { fail("stale callback") }
+    assertSame(fresh, restore.pendingFor(next))
   }
 
   @Test fun openingTheZoomSheetDoesNotEditTheParkedZoom() {

@@ -2267,6 +2267,11 @@ class PlayerViewModel(
   @Volatile internal var panRevision = 0L
     private set
 
+  private fun noteZoomEdit() {
+    zoomRevision++
+    if (!isNativeEngineActive()) PlaybackStateSaveCoordinator.zoomRestore.edited(PlaybackSession.state.value)
+  }
+
   val videoAspect: StateFlow<VideoAspect> = _videoAspect.asStateFlow()
 
   // Current aspect ratio value (for custom ratios and tracking)
@@ -3087,7 +3092,7 @@ class PlayerViewModel(
   internal fun adoptMpvCropZoom(generation: Long, mediaId: String): Boolean {
     if (isNativeEngineActive() || !dynamicCropApplies()) return false
     val session = PlaybackSession.state.value
-    if (!session.readyForCrop || generation != session.generation || session.currentItem?.stableId != mediaId) return false
+    if (!session.hasActiveItem(generation, mediaId)) return false
     val saved = PlaybackStateSaveCoordinator.activeCropZoom(session, generation, mediaId)
     // A ready reattachment can skip the normal new-item reset.
     manualCropZoom = saved?.zoom
@@ -6902,7 +6907,7 @@ class PlayerViewModel(
   private fun stopDynamicCropForManualAspect() {
     if (!playerPreferences.dynamicCrop.get()) return
     savedManualAspect = null
-    zoomRevision++
+    noteZoomEdit()
     playerPreferences.dynamicCrop.set(false)
     syncDynamicCrop()
     restoreManualCropZoom()
@@ -6931,7 +6936,7 @@ class PlayerViewModel(
       resetVideoPan()
       changeVideoAspect(VideoAspect.Fit, showUpdate = false, persistGlobal = false)
     }
-    zoomRevision++
+    noteZoomEdit()
     playerPreferences.dynamicCrop.set(enabled)
     syncDynamicCrop()
     if (!enabled) {
@@ -7437,7 +7442,7 @@ class PlayerViewModel(
 
   fun setVideoZoom(zoom: Float) {
     if (!canEditCropZoom()) return
-    zoomRevision++
+    noteZoomEdit()
     applyVideoZoom(zoom)
     if (dynamicCropApplies()) rememberCropZoom(_videoZoom.value, _videoZoom.value)
   }
@@ -7507,7 +7512,7 @@ class PlayerViewModel(
   ) {
     if (!canEditCropZoom()) return
     val clampedZoom = zoom.coerceIn(VideoZoomPanMath.MIN_ZOOM, VideoZoomPanMath.MAX_ZOOM)
-    zoomRevision++
+    noteZoomEdit()
     panRevision++
     if (dynamicCropApplies()) rememberCropZoom(clampedZoom, clampedZoom)
     val attachedHost = hostOrNull

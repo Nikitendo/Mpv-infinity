@@ -3502,7 +3502,9 @@ class MediaPlaybackService :
       }
     }.getOrNull()
     val speed = nullableDouble("speed")
-    val generation = PlaybackSession.state.value.activeGeneration
+    val zoomSession = PlaybackSession.state.value
+    val generation = zoomSession.activeGeneration
+    val restoringZoom = PlaybackStateSaveCoordinator.zoomRestore.pendingFor(zoomSession) != null
     val zoom = nullableDouble("video-zoom")
     val sid = nullableTrack("sid")
     val secondarySid = nullableTrack("secondary-sid")
@@ -3524,7 +3526,7 @@ class MediaPlaybackService :
       playbackSettingsAreKnown = speed != null && zoom != null,
       videoPresentationIsKnown = false,
       playbackSpeed = speed ?: oldState?.playbackSpeed ?: DEFAULT_PLAYBACK_STATE_SPEED,
-      videoZoom = if (playerPreferences.dynamicCrop.get() &&
+      videoZoom = if (restoringZoom) null else if (playerPreferences.dynamicCrop.get() &&
         !MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.DYNAMIC_CROP)
       ) {
         PlaybackStateSaveCoordinator.activeCropZoom(PlaybackSession.state.value, generation, identifier)?.zoom

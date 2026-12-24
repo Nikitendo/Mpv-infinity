@@ -38,6 +38,12 @@ internal data class ManualCropZoom(
 internal fun matchingCropZoom(generation: Long, mediaId: String, manual: ManualCropZoom?): ManualCropZoom? =
   manual?.takeIf { generation > 0L && it.generation == generation && it.mediaId == mediaId }
 
+// FILE_LOADED can keep the session in LOADING until the resume seek finishes.
+// That blocks new controls, but an existing handoff already belongs to this item.
+internal fun PlaybackSessionState.hasActiveItem(load: Long, id: String): Boolean =
+  load > 0L && generation == load && activeGeneration == load && currentItem?.stableId == id &&
+    (phase == PlaybackPhase.LOADING || phase == PlaybackPhase.READY || phase == PlaybackPhase.BACKGROUND)
+
 internal val PlaybackSessionState.readyForCrop: Boolean
   get() = generation > 0L && generation == activeGeneration && currentItem != null &&
     (phase == PlaybackPhase.READY || phase == PlaybackPhase.BACKGROUND)
