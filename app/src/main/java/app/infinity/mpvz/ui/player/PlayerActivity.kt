@@ -5020,8 +5020,13 @@ class PlayerActivity :
       } catch (error: Exception) {
         Log.w(TAG, "Cannot resume video framing restore", error)
         // A failed lookup is not evidence that the video has no saved settings.
-        if (ownsPlaybackSession() && framingRestore.pendingFor(PlaybackSession.state.value) === pending) {
+        if (activeEngineMode == PlaybackEngineMode.MPV && ownsPlaybackSession() &&
+          framingRestore.pendingFor(PlaybackSession.state.value) === pending
+        ) {
           failedFramingRead = pending
+          if (deferredInterpolation === pending) {
+            Toast.makeText(this@PlayerActivity, R.string.toast_interpolation_restart_failed, Toast.LENGTH_LONG).show()
+          }
         }
         return@launch
       }
@@ -9482,6 +9487,7 @@ class PlayerActivity :
         ?: extractUriFromIntent(this.intent)?.toString()
     val previouslyLoadedTorrentFileIndex = this.intent.getIntExtra("torrent_file_index", -1)
     val previousItemWasReady = isReady
+    val previousInterpolation = deferredInterpolation
 
     setIntent(intent)
     applyInitialVideoOrientation(intent)
@@ -9617,6 +9623,13 @@ class PlayerActivity :
 
       if (alreadyPlayingThisItem) {
         Log.d(TAG, "onNewIntent: same item already playing, skipping reload")
+        // beginMediaRequest invalidates pending work. This branch retains the
+        // live renderer, so keep its request only if the exact load survived.
+        if (previousInterpolation != null && activeEngineMode == PlaybackEngineMode.MPV &&
+          framingRestore.pendingFor(PlaybackSession.state.value) === previousInterpolation
+        ) {
+          deferredInterpolation = previousInterpolation
+        }
         // Just ensure the player is visible
         if (isBackgroundPlaybackEnabled()) {
           syncBackgroundPlaybackService(updateThumbnail = false)
