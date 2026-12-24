@@ -6908,7 +6908,9 @@ class PlayerViewModel(
   private fun stopDynamicCropForManualAspect() {
     if (!playerPreferences.dynamicCrop.get()) return
     savedManualAspect = null
-    noteZoomEdit()
+    // Invalidate captured transforms without claiming a zoom gesture.
+    // If there is no parked zoom yet, the load still has to restore it.
+    zoomRevision++
     playerPreferences.dynamicCrop.set(false)
     syncDynamicCrop()
     restoreManualCropZoom()
@@ -6916,6 +6918,10 @@ class PlayerViewModel(
 
   fun setDynamicCrop(enabled: Boolean) {
     if (enabled == playerPreferences.dynamicCrop.get()) return
+    if (!isNativeEngineActive() && !PlaybackStateSaveCoordinator.framingRestore.canCapture(PlaybackSession.state.value)) {
+      showToast(appContext.getString(R.string.ui_loading_video_info))
+      return
+    }
     if (enabled) {
       val manualZoom = if (isNativeEngineActive()) {
         _videoZoom.value
@@ -6954,7 +6960,10 @@ class PlayerViewModel(
   }
 
   fun setAutoCropBlackBars(enabled: Boolean) {
-    if (enabled && playerPreferences.dynamicCrop.get()) setDynamicCrop(false)
+    if (enabled && playerPreferences.dynamicCrop.get()) {
+      setDynamicCrop(false)
+      if (playerPreferences.dynamicCrop.get()) return
+    }
     playerPreferences.autoCropBlackBars.set(enabled)
     autoCropJob?.cancel()
     autoCropJob = null

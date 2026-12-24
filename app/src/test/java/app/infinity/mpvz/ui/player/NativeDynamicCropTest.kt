@@ -355,6 +355,58 @@ class NativeDynamicCropTest {
     }
   }
 
+  @Test fun cropCannotCaptureTemporaryZoomOrAspectWhileTheOtherFieldIsLoading() {
+    val session = videoSession()
+    for (zoom in listOf(false, true)) for (aspect in listOf(false, true)) {
+      val restore = MpvFramingRestore()
+      val ticket = checkNotNull(restore.begin(session, 12L, "episode", null))
+      if (zoom) restore.zoomEdited(session)
+      if (aspect) restore.aspectEdited(session, "Crop" to -1f)
+      assertEquals(zoom && aspect, restore.canCapture(session))
+      var zoomRestored = false
+      restore.finish(ticket, session, true, { zoomRestored = true }, { "Fit" to -1f })
+      assertEquals(!zoom, zoomRestored)
+      assertTrue(restore.canCapture(session))
+      assertFalse(restore.canCapture(videoSession(PlaybackPhase.LOADING)))
+    }
+  }
+
+  @Test fun interpolationReplaySettlesBothFieldsBeforeTheNextEdit() {
+    val session = videoSession()
+    val aspect = "Fit" to 1.85f
+    for (editZoom in listOf(true, false)) {
+      val restore = MpvFramingRestore()
+      restore.restoredAfterRestart(session, 12L, "episode", aspect)
+      if (editZoom) restore.zoomEdited(session) else restore.aspectEdited(session, "Crop" to -1f)
+      val edited = checkNotNull(restore.stateFor(session))
+      assertTrue(edited.zoomKnown)
+      assertEquals(if (editZoom) aspect else ("Crop" to -1f), edited.aspect)
+      assertNull(restore.begin(session, 12L, "episode", null))
+      restore.restoredAfterRestart(session, 11L, "episode", aspect)
+      restore.restoredAfterRestart(session, 12L, "other", aspect)
+      assertSame(edited, restore.stateFor(session))
+    }
+  }
+
+  @Test fun framingReadersAndModeChangesDoNotCreateUnrelatedWrites() {
+    val activity = File(src, "PlayerActivity.kt").readText()
+    val resume = activity.substringAfter("private fun resumeFramingRestore(")
+      .substringBefore("private fun attachToPlaybackSession(")
+    assertTrue(resume.contains("readPlaybackState(pending.mediaId, pending.legacyId)"))
+    val read = activity.substringAfter("private suspend fun readPlaybackState(")
+      .substringBefore("private suspend fun loadVideoPlaybackState(")
+    assertTrue(read.contains("getVideoDataByTitle(legacyKey)"))
+    assertTrue(read.contains("providerBackingKey"))
+    assertFalse(read.contains("upsert("))
+    val vm = File(src, "PlayerViewModel.kt").readText()
+    val manual = vm.substringAfter("private fun stopDynamicCropForManualAspect()").substringBefore("fun setDynamicCrop(")
+    assertFalse(manual.contains("noteZoomEdit()"))
+    val toggle = vm.substringAfter("fun setDynamicCrop(").substringBefore("val manualZoom =")
+    assertTrue(toggle.contains("framingRestore.canCapture("))
+    val replay = activity.substringAfter("viewModel.restoreMpvFraming(savedTransform)").substringBefore("viewModel.restoreABLoopState")
+    assertTrue(replay.contains("framingRestore.restoredAfterRestart("))
+  }
+
   @Test fun differentItemsAndRetiredGenerationsCannotConsumeAPendingRestore() {
     val session = videoSession()
     val restore = MpvFramingRestore()

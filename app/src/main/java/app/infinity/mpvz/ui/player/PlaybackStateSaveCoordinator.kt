@@ -27,13 +27,26 @@ internal class MpvFramingRestore {
     val zoomKnown: Boolean = false,
     val aspect: Pair<String, Float>? = null,
   ) {
-    val pending get() = started && (!zoomKnown || aspect == null)
+    val complete get() = zoomKnown && aspect != null
+    val pending get() = started && !complete
   }
 
   @Volatile private var current: State? = null
 
   fun stateFor(session: PlaybackSessionState): State? =
     current?.takeIf { session.hasActiveItem(it.request.generation, it.request.mediaId) }
+
+  // A mode change captures both values together. READY only describes mpv,
+  // not the asynchronous settings read. Service-only playback can have no read.
+  fun canCapture(session: PlaybackSessionState): Boolean =
+    session.readyForCrop && stateFor(session)?.complete != false
+
+  // A same-file renderer restart replays live settings instead of reading Room.
+  // Publish both fields together, so a later edit cannot hide the other field.
+  fun restoredAfterRestart(session: PlaybackSessionState, generation: Long, id: String, aspect: Pair<String, Float>) {
+    if (!session.hasActiveItem(generation, id)) return
+    current = State(Request(generation, id, null), started = true, zoomKnown = true, aspect = aspect)
+  }
 
   fun pendingFor(session: PlaybackSessionState): Request? =
     stateFor(session)?.takeIf { it.pending }?.request

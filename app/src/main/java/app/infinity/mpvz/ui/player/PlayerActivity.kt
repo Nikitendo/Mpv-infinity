@@ -871,6 +871,19 @@ class PlayerActivity :
         }
         val session = PlaybackSession.state.value
         val item = session.currentItem ?: return@launch
+        // Never retire the load that still owns a pending settings read.
+        if (framingRestore.pendingFor(session) != null) {
+          val settled = withTimeoutOrNull(5_000L) {
+            while (ownsPlaybackSession() && framingRestore.pendingFor(PlaybackSession.state.value) != null) {
+              delay(50L)
+            }
+            true
+          }
+          if (!ownsPlaybackSession() || !PlaybackSession.isCurrentGeneration(session.generation)) return@launch
+          if (settled == true) continue // Re-read the latest interpolation preference and session.
+          Toast.makeText(this@PlayerActivity, R.string.ui_loading_video_info, Toast.LENGTH_SHORT).show()
+          return@launch
+        }
         val position = PlaybackSession.getPropertyDouble("time-pos")
         if (!isReady || session.phase !in setOf(PlaybackPhase.READY, PlaybackPhase.BACKGROUND) ||
           activeSaveMediaIdentifier != mediaIdentifier || position == null || !position.isFinite() ||
@@ -1091,6 +1104,9 @@ class PlayerActivity :
                   }
                   // Pan normalization uses the restored aspect and the visible (not parked) zoom.
                   viewModel.restoreMpvFraming(savedTransform)
+                  framingRestore.restoredAfterRestart(
+                    PlaybackSession.state.value, generation, state.mediaId, viewModel.aspectForPersistence(),
+                  )
                   viewModel.restoreABLoopState(loopState)
                   true
                 }
@@ -4976,7 +4992,9 @@ class PlayerActivity :
     val pending = framing.request
     lifecycleScope.launch {
       val saved = try {
-        withContext(Dispatchers.IO) { resolvePlaybackState(pending.mediaId, pending.legacyId) }
+        // Only the original load may migrate a legacy row. A second upsert
+        // could overwrite a newer checkpoint even if we reject the result.
+        withContext(Dispatchers.IO) { readPlaybackState(pending.mediaId, pending.legacyId) }
       } catch (cancelled: CancellationException) {
         throw cancelled
       } catch (error: Exception) {
@@ -8899,13 +8917,21 @@ class PlayerActivity :
 
   private fun Long.toSecondsInt(): Int = (this.coerceAtLeast(0L) / 1000L).toInt()
 
-  /**
-   * Loads and applies saved playback state from the database.
-   *
-   * @param mediaTitle The title of the media being played
-   * @return true if saved state was found and applied, false otherwise
-   */
   private suspend fun resolvePlaybackState(
+    identifier: String,
+    legacyIdentifier: String?,
+    legacyContentUri: String? = null,
+    legacyDataPathCache: MutableMap<String, String?>? = null,
+  ): PlaybackStateEntity? {
+    val row = readPlaybackState(identifier, legacyIdentifier, legacyContentUri, legacyDataPathCache) ?: return null
+    if (row.mediaTitle == identifier) return row
+    val migrated = row.copy(mediaTitle = identifier)
+    playbackStateRepository.upsert(migrated)
+    Log.d(TAG, "Migrated playback state to collision-resistant media identifier")
+    return migrated
+  }
+
+  private suspend fun readPlaybackState(
     identifier: String,
     legacyIdentifier: String?,
     legacyContentUri: String? = null,
@@ -8921,12 +8947,7 @@ class PlayerActivity :
       it.isNotBlank() && it != identifier && isCollisionResistant(it)
     }
     if (legacyKey != null) {
-      playbackStateRepository.getVideoDataByTitle(legacyKey)?.let { legacyState ->
-        val migrated = legacyState.copy(mediaTitle = identifier)
-        playbackStateRepository.upsert(migrated)
-        Log.d(TAG, "Migrated playback state to collision-resistant media identifier")
-        return migrated
-      }
+      playbackStateRepository.getVideoDataByTitle(legacyKey)?.let { return it }
     }
 
     val providerUri = legacyContentUri
@@ -8949,12 +8970,7 @@ class PlayerActivity :
       backingPath
     }?.takeIf { !it.isNullOrBlank() }?.let(PlaybackIdentity::forLocalPath)
       ?.takeIf { it != identifier && isCollisionResistant(it) }
-    val providerState = providerBackingKey?.let { playbackStateRepository.getVideoDataByTitle(it) }
-      ?: return null
-    val migrated = providerState.copy(mediaTitle = identifier)
-    playbackStateRepository.upsert(migrated)
-    Log.d(TAG, "Migrated playback state from content URI backing path")
-    return migrated
+    return providerBackingKey?.let { playbackStateRepository.getVideoDataByTitle(it) }
   }
 
   private suspend fun loadVideoPlaybackState(
