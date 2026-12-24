@@ -12,6 +12,7 @@ import app.infinity.mpvz.ui.player.readyForCrop
 import androidx.compose.runtime.collectAsState as composeCollectAsState
 import androidx.compose.runtime.mutableStateOf
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 
 import androidx.compose.animation.Crossfade
@@ -79,11 +80,17 @@ fun VideoZoomSheet(
   // wait for it off Main and discard the result on a session or zoom change.
   LaunchedEffect(generation, ready, videoZoom) {
     if (initialized || !ready || nativeActive) return@LaunchedEffect
-    val live = PlaybackSession.getPropertyDoubleNow("video-zoom")
-      ?: withContext(Dispatchers.IO) { PlaybackSession.getPropertyDouble("video-zoom") }
-    if (live != null && live.isFinite() && PlaybackSession.state.value.generation == generation) {
-      zoom = live.toFloat()
-      initialized = true
+    repeat(4) { attempt ->
+      if (attempt > 0) delay(100L)
+      val current = PlaybackSession.state.value
+      if (current.generation != generation || !current.readyForCrop) return@LaunchedEffect
+      val live = PlaybackSession.getPropertyDoubleNow("video-zoom")
+        ?: withContext(Dispatchers.IO) { PlaybackSession.getPropertyDouble("video-zoom") }
+      if (live != null && live.isFinite() && PlaybackSession.state.value.generation == generation) {
+        zoom = live.toFloat()
+        initialized = true
+        return@LaunchedEffect
+      }
     }
   }
   val canEditZoom = zoomControlEnabled && initialized

@@ -3086,10 +3086,13 @@ class PlayerViewModel(
   // A replacement core may be READY before the outgoing screen replayed zoom.
   internal fun adoptMpvCropZoom(generation: Long, mediaId: String): Boolean {
     if (isNativeEngineActive() || !dynamicCropApplies()) return false
-    val saved = PlaybackStateSaveCoordinator.activeCropZoom(PlaybackSession.state.value, generation, mediaId)
-      ?: return false
-    manualCropZoom = saved.zoom
-    savedManualAspect = saved.manualAspect
+    val session = PlaybackSession.state.value
+    if (!session.readyForCrop || generation != session.generation || session.currentItem?.stableId != mediaId) return false
+    val saved = PlaybackStateSaveCoordinator.activeCropZoom(session, generation, mediaId)
+    // A ready reattachment can skip the normal new-item reset.
+    manualCropZoom = saved?.zoom
+    savedManualAspect = saved?.manualAspect
+    if (saved == null) return false
     applyVideoZoom(saved.visibleZoom)
     return true
   }
@@ -7428,7 +7431,12 @@ class PlayerViewModel(
     if (saved != null) applyVideoZoom(saved)
   }
 
+  // During core replacement there is no active item to receive or publish a pinch.
+  private fun canEditCropZoom(): Boolean =
+    isNativeEngineActive() || !dynamicCropApplies() || PlaybackSession.state.value.readyForCrop
+
   fun setVideoZoom(zoom: Float) {
+    if (!canEditCropZoom()) return
     zoomRevision++
     applyVideoZoom(zoom)
     if (dynamicCropApplies()) rememberCropZoom(_videoZoom.value, _videoZoom.value)
@@ -7497,6 +7505,7 @@ class PlayerViewModel(
     x: Float,
     y: Float,
   ) {
+    if (!canEditCropZoom()) return
     val clampedZoom = zoom.coerceIn(VideoZoomPanMath.MIN_ZOOM, VideoZoomPanMath.MAX_ZOOM)
     zoomRevision++
     panRevision++

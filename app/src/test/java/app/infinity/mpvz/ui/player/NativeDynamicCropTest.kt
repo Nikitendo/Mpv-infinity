@@ -284,6 +284,19 @@ class NativeDynamicCropTest {
     }
   }
 
+  @Test fun bothMpvZoomRestorePathsRespectGesturesDuringTheDatabaseRead() {
+    val activity = File(src, "PlayerActivity.kt").readText()
+    val loaded = activity.substringAfter("private fun handleFileLoaded(loadGeneration: Long)")
+      .substringBefore("// Save to recently played")
+    val capture = loaded.indexOf("val zoomRevisionAtLoad = viewModel.zoomRevision")
+    assertTrue(capture >= 0 && capture < loaded.indexOf("loadVideoPlaybackState("))
+    val fallback = loaded.substringAfter("if (!audioPlayback && !hasState && !keepSessionFraming)", "")
+    assertTrue(fallback.substringBefore("viewModel.restoreVideoZoom(").contains("viewModel.zoomRevision == zoomRevisionAtLoad"))
+    val restore = activity.substringAfter("private suspend fun loadVideoPlaybackState(")
+      .substringAfter("val state = resolvePlaybackState(", "").substringBefore("viewModel.restoreVideoZoom(state.videoZoom)")
+    assertTrue(restore.contains("viewModel.zoomRevision == zoomRevisionAtLoad"))
+  }
+
   @Test fun openingTheZoomSheetDoesNotEditTheParkedZoom() {
     val sheet = File(src, "controls/components/sheets/VideoZoomSheet.kt").readText()
     val init = sheet.substringAfter("val panAndZoomEnabled by").substringBefore("PlayerSheet(onDismissRequest")

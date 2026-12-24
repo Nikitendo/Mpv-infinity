@@ -7709,6 +7709,8 @@ class PlayerActivity :
     // Preserve its live handoff while still restoring tracks and position.
     val keepSessionFraming = mpvInterpolationReloadGeneration != loadGeneration &&
       viewModel.adoptMpvCropZoom(loadGeneration, loadedMediaIdentifier)
+    // Capture on Main before dispatching the database read, including the no-row fallback.
+    val zoomRevisionAtLoad = viewModel.zoomRevision
     val loadedLegacyIdentifier = legacyMediaIdentifier
     val loadedIntent = Intent(intent)
     val loadedPlaylistIndex = playlistIndex
@@ -7743,6 +7745,7 @@ class PlayerActivity :
                 identifier = loadedMediaIdentifier,
                 legacyIdentifier = loadedLegacyIdentifier,
                 keepSessionFraming = keepSessionFraming,
+                zoomRevisionAtLoad = zoomRevisionAtLoad,
                 loadGeneration = loadGeneration,
                 positionRestoreOverride = positionRestoreOverride,
                 initialPositionApplied = initialPositionApplied,
@@ -7771,7 +7774,9 @@ class PlayerActivity :
           if (!audioPlayback && !hasState && !keepSessionFraming) {
             withContext(Dispatchers.Main) {
               if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return@withContext
-              viewModel.restoreVideoZoom(playerPreferences.defaultVideoZoom.get())
+              if (ownsPlaybackSession() && viewModel.zoomRevision == zoomRevisionAtLoad) {
+                viewModel.restoreVideoZoom(playerPreferences.defaultVideoZoom.get())
+              }
             }
           }
         }
@@ -8914,6 +8919,7 @@ class PlayerActivity :
     identifier: String,
     legacyIdentifier: String?,
     keepSessionFraming: Boolean,
+    zoomRevisionAtLoad: Long,
     loadGeneration: Long,
     positionRestoreOverride: PlaybackPositionRestoreOverride?,
     initialPositionApplied: Boolean,
@@ -8944,8 +8950,10 @@ class PlayerActivity :
 
       withContext(Dispatchers.Main.immediate) {
         if (!PlaybackSession.isCurrentGeneration(loadGeneration)) return@withContext
-        if (keepSessionFraming) return@withContext
-        if (state != null) viewModel.restoreVideoZoom(state.videoZoom)
+        if (keepSessionFraming || !ownsPlaybackSession()) return@withContext
+        if (state != null && viewModel.zoomRevision == zoomRevisionAtLoad) {
+          viewModel.restoreVideoZoom(state.videoZoom)
+        }
         restorePerVideoAspectIfCurrent(
           hasSavedState = state != null,
           rememberVideoAspectPerVideo = playerPreferences.rememberVideoAspectPerVideo.get(),
