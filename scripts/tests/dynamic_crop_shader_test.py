@@ -49,6 +49,11 @@ class DynamicCropShaderTest(unittest.TestCase):
             (tunnel, 109, 180, 180), (wide, 109, 960, 411), (full, 0, 576, 432),
             (full, 0, 576, 432), (mid, 0, 576, 324), (mid, 0, 576, 324),
             (mid, 64, 768, 432), (wide, 109, 960, 411),
+            # Open an unfamiliar ratio on clear edges. An immediate reversal
+            # still needs a second sample, even for the familiar wider format.
+            (wide, 109, 960, 411), (dark, 109, 0, 0), (title, 109, 390, 90),
+            (frame(0, 40, 640, 400), 43, 691, 432),
+            (wide, 43, 691, 296), (wide, 109, 960, 411),
         ]
         with tempfile.TemporaryDirectory() as working:
             folder = Path(working)

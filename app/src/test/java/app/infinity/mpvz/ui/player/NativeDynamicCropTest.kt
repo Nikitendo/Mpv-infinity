@@ -67,7 +67,7 @@ class NativeDynamicCropTest {
 
   @Test fun staleCopySchedulesAnotherReadBeforeProcessingAnyEvidence() {
     val finish = File(src, "SurfaceCropController.kt").readText()
-      .substringAfter("fun finish(").substringBefore("tracker.observe(result)")
+      .substringAfter("fun finish(").substringBefore("tracker.observe(")
     val stale = finish.substringAfter("pending = false", "").substringAfter("epoch != sampleEpoch", "")
       .substringBefore("} else")
     assertTrue(stale.substringAfter("reads.reset()", "").contains("sample()"))
@@ -578,6 +578,96 @@ class NativeDynamicCropTest {
     assertEquals(1f, observe(full), 0f)
   }
 
+  // The upper edge is lit mainly on the right, the lower one has only
+  // scattered dim objects. Equally spaced probes can miss the highlights.
+  private fun dimScene(inset: Int) = IntArray(80 * 256) { i ->
+    val x = i % 80
+    val y = i / 80
+    val level = when {
+      y < inset || y >= 256 - inset -> 0
+      y < inset + 12 -> if (x in 43..69) 50 else 2
+      y >= 244 - inset -> if (x in 2..4 || x in 37..40 || x in 67..68) 13 else 0
+      x < 16 || x >= 66 -> if (y % 3 == 0) 48 else 15
+      else -> 1
+    }
+    0xff000000.toInt() or (0x10101 * level)
+  }
+
+  @Test fun directNativeFindsDimBoundariesWithoutChangingMpvMeasurement() {
+    for (inset in listOf(14, 26, 32, 54, 66)) {
+      val pixels = dimScene(inset)
+      assertNull(detector.measure(pixels))
+      assertEquals(inset, detector.measureDirect(pixels)?.inset)
+      assertNull(detector.measure(pixels))
+    }
+    assertEquals(detector.measure(wide), detector.measureDirect(wide))
+    assertNull(detector.measureDirect(dimScene(6)))
+  }
+
+  @Test fun directNativeConfirmsNewBarsThenReturnsOnFirstDimSample() {
+    val direct = LetterboxTracker(directNative = true)
+    val bars = checkNotNull(detector.measureDirect(dimScene(26)))
+    fun zoom() = direct.scale(2400, 1440)
+    repeat(2) {
+      direct.observe(bars)
+      assertEquals(1f, zoom(), 0f)
+    }
+    direct.observe(bars)
+    val cropped = zoom()
+    assertEquals(256f / 204, cropped, 0f)
+    val open = detector.measureDirect(full)
+    repeat(2) { direct.observe(open) }
+    assertEquals(1f, zoom(), 0f)
+    direct.observe(bars)
+    assertEquals(cropped, zoom(), 0f)
+    direct.reset()
+    direct.observe(bars)
+    assertEquals(1f, zoom(), 0f)
+  }
+
+  @Test fun clearEdgesCanRevealAnUnfamiliarRatioWithoutAnImmediateReversal() {
+    val direct = LetterboxTracker(directNative = true)
+    val scope = detector.measureDirect(wide)
+    repeat(3) { direct.observe(scope) }
+    val reveal = LetterboxDetector.Evidence(32, strong = false, clearEdges = true)
+    direct.observe(reveal)
+    repeat(20) {
+      assertEquals(4f / 3, direct.scale(2400, 1440), 0f)
+      direct.observe(scope)
+      assertEquals(4f / 3, direct.scale(2400, 1440), 0f)
+      direct.observe(reveal)
+    }
+  }
+
+  @Test fun failedCopiesDoNotAgeTheDirectReversalGuard() {
+    val direct = LetterboxTracker(directNative = true)
+    val bars = detector.measureDirect(dimScene(26))
+    repeat(3) { direct.observe(bars) }
+    direct.observe(detector.measureDirect(full))
+    repeat(5) { direct.observe(null, failed = true) }
+    direct.observe(bars)
+    assertEquals(1f, direct.scale(2400, 1440), 0f)
+    repeat(3) { direct.observe(null) }
+    assertEquals(1f, direct.scale(2400, 1440), 0f)
+    direct.observe(bars)
+    assertEquals(256f / 204, direct.scale(2400, 1440), 0f)
+  }
+
+  @Test fun directNativeRequiresDetailAtBothEdgesToOpenADimScene() {
+    val dim = IntArray(80 * 256) { i ->
+      val x = i % 80
+      val y = i / 80
+      val level = if (y < 13 || y >= 243) {
+        if (x < 12 || x in 47..68) 15 else 2
+      } else if (x < 15 || x > 63) 48 else 1
+      0xff000000.toInt() or (0x10101 * level)
+    }
+    assertNull(detector.measure(dim))
+    assertEquals(0, detector.measureDirect(dim)?.inset)
+    dim.fill(0xff000000.toInt(), 243 * 80)
+    assertNull(detector.measureDirect(dim))
+  }
+
   @Test fun missingDataCancelsOnlyPendingChanges() {
     repeat(2) { observe(wide) }
     tracker.observe(null)
@@ -636,7 +726,10 @@ class NativeDynamicCropTest {
       frame { _, y -> y in 10..215 },
       frame { _, y -> y in 55..59 || y in 196..200 },
     )
-    for (sample in cases) assertNull(detector.measure(sample))
+    for (sample in cases) {
+      assertNull(detector.measure(sample))
+      assertNull(detector.measureDirect(sample))
+    }
   }
 
   @Test fun dolbyIdentifiedEvenWithHevcMimeOrMissingTransfer() {

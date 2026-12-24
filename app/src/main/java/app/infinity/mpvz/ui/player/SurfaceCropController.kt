@@ -144,8 +144,8 @@ internal class SurfaceCropController(
     Handler(thread.looper)
   }
   private val detector = LetterboxDetector()
-  private val tracker = LetterboxTracker()
-  private var sampleEpoch = 0L
+  private val tracker = LetterboxTracker(directNative = player != null)
+  @Volatile private var sampleEpoch = 0L
   private val refresh = PausedRefresh(
     requestSample = ::requestSample,
     pending = { pending },
@@ -269,10 +269,17 @@ internal class SurfaceCropController(
     output.addOnLayoutChangeListener(layout)
     target.addOnLayoutChangeListener(layout)
     val token = generation
-    val callback = VideoFrameMetadataListener { _, releaseTimeNs, _, _ ->
-      // Media3 calls from the playback thread, sometimes ahead of presentation.
-      val delayMs = ((releaseTimeNs - System.nanoTime()) / 1_000_000L).coerceIn(0L, 50L)
-      main.postDelayed({ if (token == generation) sample() }, delayMs)
+    val afterRender = Handler(player.playbackLooper)
+    val callback = VideoFrameMetadataListener { _, _, _, _ ->
+      val epoch = sampleEpoch
+      // Media3 notifies before releasing the buffer. Let the render call
+      // return, then give the producer a short head start on queueing it.
+      // PixelCopy has no presentation timestamp, so cut timing is best effort.
+      afterRender.post {
+        main.postDelayed({
+          if (token == generation && epoch == sampleEpoch) sample()
+        }, 3L)
+      }
     }
     listener = callback
     player.setVideoFrameMetadataListener(callback)
@@ -345,7 +352,7 @@ internal class SurfaceCropController(
           } else if (eligible()) {
             // A pinch may also have started while PixelCopy was in flight.
             if (failed) reads.failed(SystemClock.uptimeMillis(), allowRetry) else reads.succeeded()
-            tracker.observe(result)
+            tracker.observe(result, failed = failed)
             refresh.finish(result, failed)
             resize()
           } else {
@@ -357,7 +364,7 @@ internal class SurfaceCropController(
         PixelCopy.request(source, rect, bitmap, { status ->
           if (status == PixelCopy.SUCCESS) {
             bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
-            finish(detector.measure(pixels))
+            finish(if (player != null) detector.measureDirect(pixels) else detector.measure(pixels))
           } else {
             finish(null, failed = true)
           }

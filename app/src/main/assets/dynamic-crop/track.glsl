@@ -7,7 +7,7 @@ vec4 dcRow(float n) {
 }
 
 // x = measured inset (-1 unknown, 0 verified full frame), y = decisive evidence.
-vec2 measureBorders() {
+vec2 measureBorders(float previousInset) {
     float top = -1.0, bottom = -1.0;
     for (int i = 0; i < 144; ++i) {
         float n = float(i);
@@ -43,8 +43,8 @@ vec2 measureBorders() {
     }
     if (wings < 6.0 || broad < 18.0 || area.r < 10.0 || area.a < 1.2 ||
         min(area.g, area.b) < 5.0) return unknown;
-    bool strong = boundary.r >= 0.4875 && wing >= 0.2 && boundary.a >= 0.125 &&
-                  broad >= 24.0 && area.a >= 3.2;
+    bool clearEdges = boundary.r >= 0.4875 && wing >= 0.2 && boundary.a >= 0.125;
+    bool strong = clearEdges && (edge < previousInset || (broad >= 24.0 && area.a >= 3.2));
     return vec2(edge, strong ? 1.0 : 0.0);
 }
 
@@ -54,7 +54,7 @@ vec4 hook() {
         state = floor(texture2D(image0, vec2(0.25, 0.5)) * 255.0 + 0.5);
         known = floor(texture2D(image0, vec2(0.75, 0.5)) * 255.0 + 0.5);
     }
-    vec2 sampleInfo = measureBorders();
+    vec2 sampleInfo = measureBorders(state.r);
     float edge = sampleInfo.x;
     // state = locked inset, proposed inset, confirmations, reversal guard.
     if (edge < 0.0) {
@@ -70,8 +70,9 @@ vec4 hook() {
         else if (diff.b <= 4.0) target = known.b;
         else if (diff.a <= 4.0) target = known.a;
         bool familiar = target == 0.0 || any(lessThanEqual(diff, vec4(4.0)));
-        float required = familiar || target < state.r ? 2.0 : 3.0;
-        if (familiar && sampleInfo.y > 0.5 && state.a == 0.0) required = 1.0;
+        bool canSwitchEarly = familiar || target < state.r;
+        float required = canSwitchEarly ? 2.0 : 3.0;
+        if (canSwitchEarly && sampleInfo.y > 0.5 && state.a == 0.0) required = 1.0;
         if (state.b == 0.0 || abs(target - state.g) > 4.0) {
             state.g = target;
             state.b = 1.0;
