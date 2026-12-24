@@ -594,7 +594,7 @@ class NativeDynamicCropTest {
   }
 
   @Test fun directNativeFindsDimBoundariesWithoutChangingMpvMeasurement() {
-    for (inset in listOf(14, 26, 32, 54, 66)) {
+    for (inset in listOf(8, 10, 13, 14, 26, 32, 54, 66)) {
       val pixels = dimScene(inset)
       assertNull(detector.measure(pixels))
       assertEquals(inset, detector.measureDirect(pixels)?.inset)
@@ -604,7 +604,28 @@ class NativeDynamicCropTest {
     assertNull(detector.measureDirect(dimScene(6)))
   }
 
-  @Test fun directNativeConfirmsNewBarsThenReturnsOnFirstDimSample() {
+  @Test fun directNativeDoesNotLearnDimSideLightsAsBars() {
+    for (inset in listOf(8, 13, 26)) {
+      val sideLights = IntArray(80 * 256) { i ->
+        val x = i % 80
+        val y = i / 80
+        val lit = y in inset until 256 - inset && (x < 12 || x >= 68)
+        val level = if (!lit) 0 else if (y % 3 == 0) 48 else 15
+        0xff000000.toInt() or (0x10101 * level)
+      }
+      val direct = LetterboxTracker(directNative = true)
+      val ambiguous = detector.measureDirect(sideLights)
+      repeat(6) { direct.observe(ambiguous) }
+      assertEquals("inset=$inset", 1f, direct.scale(2400, 1440), 0f)
+      val bars = detector.measureDirect(dimScene(inset))
+      repeat(3) { direct.observe(bars) }
+      assertEquals(256f / (256 - 2 * inset), direct.scale(2400, 1440), 0f)
+      repeat(6) { direct.observe(ambiguous) }
+      assertEquals(256f / (256 - 2 * inset), direct.scale(2400, 1440), 0f)
+    }
+  }
+
+  @Test fun directNativeReopensOnFirstDimFullFrameAndRecallsDimBars() {
     val direct = LetterboxTracker(directNative = true)
     val bars = checkNotNull(detector.measureDirect(dimScene(26)))
     fun zoom() = direct.scale(2400, 1440)
@@ -615,9 +636,11 @@ class NativeDynamicCropTest {
     direct.observe(bars)
     val cropped = zoom()
     assertEquals(256f / 204, cropped, 0f)
-    val open = detector.measureDirect(full)
-    repeat(2) { direct.observe(open) }
+    val open = detector.measureDirect(dimFullFrame())
+    assertEquals(LetterboxDetector.Evidence(0, strong = false, clearEdges = true), open)
+    direct.observe(open)
     assertEquals(1f, zoom(), 0f)
+    direct.observe(open) // Settle the one-frame reversal guard.
     direct.observe(bars)
     assertEquals(cropped, zoom(), 0f)
     direct.reset()
@@ -653,15 +676,17 @@ class NativeDynamicCropTest {
     assertEquals(256f / 204, direct.scale(2400, 1440), 0f)
   }
 
+  private fun dimFullFrame() = IntArray(80 * 256) { i ->
+    val x = i % 80
+    val y = i / 80
+    val level = if (y < 13 || y >= 243) {
+      if (x < 12 || x in 47..68) 15 else 2
+    } else if (x < 15 || x > 63) 48 else 1
+    0xff000000.toInt() or (0x10101 * level)
+  }
+
   @Test fun directNativeRequiresDetailAtBothEdgesToOpenADimScene() {
-    val dim = IntArray(80 * 256) { i ->
-      val x = i % 80
-      val y = i / 80
-      val level = if (y < 13 || y >= 243) {
-        if (x < 12 || x in 47..68) 15 else 2
-      } else if (x < 15 || x > 63) 48 else 1
-      0xff000000.toInt() or (0x10101 * level)
-    }
+    val dim = dimFullFrame()
     assertNull(detector.measure(dim))
     assertEquals(0, detector.measureDirect(dim)?.inset)
     dim.fill(0xff000000.toInt(), 243 * 80)

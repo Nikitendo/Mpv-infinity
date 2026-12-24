@@ -19,6 +19,7 @@ internal class LetterboxDetector {
   companion object {
     const val WIDTH = 80
     const val HEIGHT = 256
+    private const val OUTER_QUARTERS = 0xf00f // Four of the 16 sections on each side.
   }
 
   data class Evidence(val inset: Int, val strong: Boolean, val clearEdges: Boolean = strong)
@@ -122,8 +123,13 @@ internal class LetterboxDetector {
     // Tiny, weak borders can be encoding noise. Never learn them as a new format.
     if (edge in 3..7) return null
     val inset = if (edge < 3) 0 else edge
-    val upper = supportedSections(inset, 1)
-    val lower = supportedSections(HEIGHT - 1 - inset, -1)
+    val upperMask = supportedSections(inset, 1)
+    val lowerMask = supportedSections(HEIGHT - 1 - inset, -1)
+    // Side lights alone can end at matching rows in a full-frame night shot.
+    // Require sustained detail in the middle half at either proposed bar.
+    if (inset > 0 && ((upperMask or lowerMask) and OUTER_QUARTERS.inv()) == 0) return null
+    val upper = Integer.bitCount(upperMask)
+    val lower = Integer.bitCount(lowerMask)
     if (min(upper, lower) < 3 || maxOf(upper, lower) < 5) return null
     // A non-black pedestal can fill the faint mask even in the bars.
     // Require detail above the normal threshold at both outside edges.
@@ -183,8 +189,7 @@ internal class LetterboxDetector {
       for (i in 0 until 10) if ((sections[start + i * step] and bit) != 0) rows++
       if (rows >= 6) supported = supported or bit
     }
-    if ((supported and 0xf00f) == 0) return 0
-    return Integer.bitCount(supported)
+    return if ((supported and OUTER_QUARTERS) == 0) 0 else supported
   }
 
   private fun fullEdge(start: Int, step: Int): Boolean {
