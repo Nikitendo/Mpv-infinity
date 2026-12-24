@@ -741,10 +741,10 @@ class PlayerActivity :
     val waiting = deferredInterpolation ?: return
     val current = framingRestore.stateFor(PlaybackSession.state.value)
     if (current != null && current.request === waiting && current.pending) return
-    deferredInterpolation = null
     if (current != null && current.request === waiting && current.complete && ownsPlaybackSession()) {
       requestMpvInterpolationRestart()
     }
+    deferredInterpolation = null
   }
 
   private val mpvInterpolationNativeWork = MpvNativeWork()
@@ -756,6 +756,7 @@ class PlayerActivity :
   fun applyInterpolationPreferencesFromControls() {
     if (!ownsPlaybackSession() || isFinishing || isDestroyed) return
     interpolationControlRequestGeneration++
+    deferredInterpolation = null // A new shortcut supersedes any deferred one.
     if (!isNativeEngineActive()) {
       requestMpvInterpolationRestart()
       return
@@ -866,10 +867,13 @@ class PlayerActivity :
   /** Only the interpolation shortcuts have permission to recreate MPV. Never used by Native. */
   private fun requestMpvInterpolationRestart() {
     if (activeEngineMode != PlaybackEngineMode.MPV || mpvInterpolationRestartJob?.isActive == true) return
+    val releasedLoad = deferredInterpolation
+    val shortcut = interpolationControlRequestGeneration
     mpvInterpolationRestartJob = lifecycleScope.launch {
       // Coalesce taps before touching the core. Once a transaction starts, finish restoration
       // before consuming any newer preference; never cancel in the middle of native teardown.
       delay(180L)
+      var expectedLoad = releasedLoad
       while (true) {
         val enabled = decoderPreferences.mpvFlowFrameInterpolation.get()
         val targetFps = decoderPreferences.mpvFlowTargetFps.get()
@@ -885,6 +889,12 @@ class PlayerActivity :
         }
         val session = PlaybackSession.state.value
         val item = session.currentItem ?: return@launch
+        // Reopening even the same file creates a different load. Only a new
+        // shortcut can retarget the debounce. Further iterations follow our own restart.
+        if (expectedLoad != null && shortcut == interpolationControlRequestGeneration &&
+          framingRestore.stateFor(session)?.request !== expectedLoad
+        ) return@launch
+        expectedLoad = null
         // Completion re-enters this path and reads the latest preference pair.
         deferredInterpolation = framingRestore.pendingFor(session)
         if (deferredInterpolation != null) {
