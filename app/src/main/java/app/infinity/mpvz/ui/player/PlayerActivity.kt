@@ -933,9 +933,10 @@ class PlayerActivity :
         val queueItemBefore = queueBefore.currentItem?.stableId
         val loopState = viewModel.abLoopState.value
         val savedFraming = viewModel.aspectForPersistence()
+        val capturedWithCrop = viewModel.dynamicCropApplies()
         val savedTransform = viewModel.currentMpvFraming().let { framing ->
           val mpvZoom = snapshot.doubleProperties["video-zoom"]?.toFloat()
-          if (viewModel.dynamicCropApplies() || mpvZoom == null) framing else framing.copy(visibleZoom = mpvZoom)
+          if (capturedWithCrop || mpvZoom == null) framing else framing.copy(visibleZoom = mpvZoom)
         }
         val aspect = viewModel.videoAspect.value
         val customAspect = PlaybackSession.getPropertyDouble("video-aspect-override")
@@ -1117,6 +1118,14 @@ class PlayerActivity :
                   if (viewModel.dynamicCropApplies()) {
                     val framing = if (useCapturedAspect) savedFraming else viewModel.aspectForPersistence()
                     viewModel.restoreVideoAspect(framing.first, framing.second, showUpdate = false)
+                  } else if (capturedWithCrop && useCapturedAspect) {
+                    // Crop was disabled while the core reloaded. The captured
+                    // renderer aspect was temporary Fit, not the manual choice.
+                    if (playerPreferences.rememberVideoAspectPerVideo.get()) {
+                      viewModel.restoreVideoAspect(savedFraming.first, savedFraming.second, showUpdate = false)
+                    } else {
+                      viewModel.restoreSavedVideoAspect(showUpdate = false)
+                    }
                   } else {
                     viewModel.restoreVideoAspect(aspectToRestore.name, customAspectToRestore, showUpdate = false)
                   }

@@ -6921,7 +6921,9 @@ class PlayerViewModel(
 
   fun setDynamicCrop(enabled: Boolean) {
     if (enabled == playerPreferences.dynamicCrop.get()) return
-    if (!isNativeEngineActive() && !PlaybackStateSaveCoordinator.framingRestore.canCapture(PlaybackSession.state.value)) {
+    val canCapture = isNativeEngineActive() ||
+      PlaybackStateSaveCoordinator.framingRestore.canCapture(PlaybackSession.state.value)
+    if (enabled && !canCapture) {
       hostOrNull?.retryFailedFramingRead()
       showToast(appContext.getString(R.string.ui_loading_video_info))
       return
@@ -6947,7 +6949,9 @@ class PlayerViewModel(
       resetVideoPan()
       changeVideoAspect(VideoAspect.Fit, showUpdate = false, persistGlobal = false)
     }
-    noteZoomEdit()
+    // Turning crop off needs no capture. Invalidate stale snapshots, but don't
+    // mark temporary zoom or aspect values as user edits during a restore.
+    if (canCapture) noteZoomEdit() else zoomRevision++
     playerPreferences.dynamicCrop.set(enabled)
     syncDynamicCrop()
     if (!enabled) {
@@ -6960,7 +6964,7 @@ class PlayerViewModel(
         restoreSavedVideoAspect()
       }
     }
-    hostOrNull?.onVideoAspectChanged()
+    if (canCapture) hostOrNull?.onVideoAspectChanged() else hostOrNull?.retryFailedFramingRead()
   }
 
   fun setAutoCropBlackBars(enabled: Boolean) {

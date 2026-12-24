@@ -439,10 +439,29 @@ class NativeDynamicCropTest {
     val vm = File(src, "PlayerViewModel.kt").readText()
     val manual = vm.substringAfter("private fun stopDynamicCropForManualAspect()").substringBefore("fun setDynamicCrop(")
     assertFalse(manual.contains("noteZoomEdit()"))
-    val toggle = vm.substringAfter("fun setDynamicCrop(").substringBefore("val manualZoom =")
-    assertTrue(toggle.contains("framingRestore.canCapture("))
     val replay = activity.substringAfter("viewModel.restoreMpvFraming(savedTransform)").substringBefore("viewModel.restoreABLoopState")
     assertTrue(replay.contains("framingRestore.restoredAfterRestart("))
+  }
+
+  @Test fun stoppingDynamicCropDuringRestoreLeavesBothFieldsForThePendingRead() {
+    val vm = File(src, "PlayerViewModel.kt").readText()
+    val toggle = vm.substringAfter("fun setDynamicCrop(").substringBefore("fun setAutoCropBlackBars(")
+    val capture = toggle.substringBefore("val manualZoom =")
+    assertTrue(capture.contains("framingRestore.canCapture("))
+    assertTrue(capture.contains("if (enabled && !canCapture)"))
+    assertTrue(toggle.contains("if (canCapture) noteZoomEdit() else zoomRevision++"))
+    assertTrue(toggle.contains("if (canCapture) hostOrNull?.onVideoAspectChanged() else hostOrNull?.retryFailedFramingRead()"))
+    val fixed = vm.substringAfter("fun setAutoCropBlackBars(").substringBefore("playerPreferences.autoCropBlackBars.set(enabled)")
+    assertTrue(fixed.contains("setDynamicCrop(false)"))
+  }
+
+  @Test fun disablingCropDuringMpvRestartRestoresTheManualAspectUnlessEditedAgain() {
+    val activity = File(src, "PlayerActivity.kt").readText()
+    val restore = activity.substringAfter("else if (capturedWithCrop && useCapturedAspect)")
+      .substringBefore("viewModel.restoreMpvFraming(savedTransform)")
+    assertTrue(restore.contains("playerPreferences.rememberVideoAspectPerVideo.get()"))
+    assertTrue(restore.contains("viewModel.restoreVideoAspect(savedFraming.first, savedFraming.second, showUpdate = false)"))
+    assertTrue(restore.contains("viewModel.restoreSavedVideoAspect(showUpdate = false)"))
   }
 
   @Test fun differentItemsAndRetiredGenerationsCannotConsumeAPendingRestore() {
