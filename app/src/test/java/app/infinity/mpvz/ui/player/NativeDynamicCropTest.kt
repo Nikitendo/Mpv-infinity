@@ -443,16 +443,41 @@ class NativeDynamicCropTest {
     assertTrue(replay.contains("framingRestore.restoredAfterRestart("))
   }
 
-  @Test fun stoppingDynamicCropDuringRestoreLeavesBothFieldsForThePendingRead() {
+  @Test fun stoppingDynamicCropRestoresParkedValuesOnlyWhenDisabling() {
     val vm = File(src, "PlayerViewModel.kt").readText()
     val toggle = vm.substringAfter("fun setDynamicCrop(").substringBefore("fun setAutoCropBlackBars(")
     val capture = toggle.substringBefore("val manualZoom =")
     assertTrue(capture.contains("framingRestore.canCapture("))
     assertTrue(capture.contains("if (enabled && !canCapture)"))
     assertTrue(toggle.contains("if (canCapture) noteZoomEdit() else zoomRevision++"))
+    val disable = toggle.substringAfter("if (!enabled) {", "")
+    assertFalse(toggle.substringBefore("if (!enabled) {").contains("restoreManualCropZoom()"))
+    assertTrue(disable.trimStart().startsWith("restoreManualCropZoom()"))
+    val parked = disable.substringAfter("restoreVideoAspect(saved.first, saved.second)", "")
+      .substringBefore("} else {")
+    assertTrue(parked.contains("!canCapture && framingRestore.pendingFor(session) != null"))
+    assertTrue(parked.contains("framingRestore.aspectEdited(session, saved)"))
+    assertTrue(parked.contains("hostOrNull?.onMpvFramingChanged()"))
     assertTrue(toggle.contains("if (canCapture) hostOrNull?.onVideoAspectChanged() else hostOrNull?.retryFailedFramingRead()"))
     val fixed = vm.substringAfter("fun setAutoCropBlackBars(").substringBefore("playerPreferences.autoCropBlackBars.set(enabled)")
     assertTrue(fixed.contains("setDynamicCrop(false)"))
+  }
+
+  @Test fun aRestoredManualAspectSurvivesALateReadWithoutSuppressingMissingZoom() {
+    val session = videoSession()
+    val manual = "Fit" to 2.39f
+    for (zoomKnown in listOf(false, true)) {
+      val restore = MpvFramingRestore()
+      val pending = checkNotNull(restore.begin(session, 12L, "episode", null))
+      if (zoomKnown) restore.zoomEdited(session)
+      restore.aspectEdited(session, manual)
+      assertEquals(zoomKnown, restore.canCapture(session))
+      var zoomReads = 0
+      restore.finish(pending, session, true, { zoomReads++ }, { "Stretch" to -1f })
+      assertEquals(if (zoomKnown) 0 else 1, zoomReads)
+      assertEquals(manual, restore.stateFor(session)?.aspect)
+      assertNull(restore.pendingFor(session))
+    }
   }
 
   @Test fun disablingCropDuringMpvRestartRestoresTheManualAspectUnlessEditedAgain() {

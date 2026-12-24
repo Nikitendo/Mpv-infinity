@@ -6921,8 +6921,9 @@ class PlayerViewModel(
 
   fun setDynamicCrop(enabled: Boolean) {
     if (enabled == playerPreferences.dynamicCrop.get()) return
-    val canCapture = isNativeEngineActive() ||
-      PlaybackStateSaveCoordinator.framingRestore.canCapture(PlaybackSession.state.value)
+    val session = PlaybackSession.state.value
+    val framingRestore = PlaybackStateSaveCoordinator.framingRestore
+    val canCapture = isNativeEngineActive() || framingRestore.canCapture(session)
     if (enabled && !canCapture) {
       hostOrNull?.retryFailedFramingRead()
       showToast(appContext.getString(R.string.ui_loading_video_info))
@@ -6933,7 +6934,6 @@ class PlayerViewModel(
         _videoZoom.value
       } else {
         if (MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.DYNAMIC_CROP)) return
-        val session = PlaybackSession.state.value
         val live = PlaybackSession.getPropertyDoubleNow("video-zoom")
         session.zoomBeforeCrop(PlaybackSession.state.value, live) ?: run {
           showToast(appContext.getString(R.string.ui_loading_video_info))
@@ -6960,6 +6960,12 @@ class PlayerViewModel(
       savedManualAspect = null
       if (saved != null && playerPreferences.rememberVideoAspectPerVideo.get()) {
         restoreVideoAspect(saved.first, saved.second)
+        // A parked aspect belongs to this load. A late read may still supply
+        // zoom, but must not replace the manual aspect with an older value.
+        if (!canCapture && framingRestore.pendingFor(session) != null) {
+          framingRestore.aspectEdited(session, saved)
+          hostOrNull?.onMpvFramingChanged()
+        }
       } else {
         restoreSavedVideoAspect()
       }
