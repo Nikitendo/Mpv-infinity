@@ -753,11 +753,15 @@ class PlayerActivity :
   fun applyInterpolationPreferencesFromControls() {
     if (!ownsPlaybackSession() || isFinishing || isDestroyed) return
     interpolationControlRequestGeneration++
-    framingRestore.deferredFor(PlaybackSession.state.value)?.interpolationDeferred = false
     if (!isNativeEngineActive()) {
-      requestMpvInterpolationRestart()
+      if (mpvInterpolationRestartJob?.isActive == true) {
+        framingRestore.queueInterpolation(PlaybackSession.state.value)
+      } else {
+        requestMpvInterpolationRestart()
+      }
       return
     }
+    framingRestore.deferredFor(PlaybackSession.state.value)?.interpolationDeferred = false
     requestNativeInterpolationRestart()
   }
 
@@ -1119,12 +1123,12 @@ class PlayerActivity :
                     // A pending lookup may still own the manual aspect. Never park temporary Fit.
                     if (!source.pending) {
                       val framing = if (useCapturedAspect) savedFraming else viewModel.aspectForPersistence()
-                      viewModel.restoreVideoAspect(framing.first, framing.second, showUpdate = false)
+                      framing?.let { (name, ratio) -> viewModel.restoreVideoAspect(name, ratio, showUpdate = false) }
                     }
                   } else if (capturedWithCrop && useCapturedAspect) {
                     // Crop was disabled while the core reloaded. The captured
                     // renderer aspect was temporary Fit, not the manual choice.
-                    if (playerPreferences.rememberVideoAspectPerVideo.get()) {
+                    if (savedFraming != null && playerPreferences.rememberVideoAspectPerVideo.get()) {
                       viewModel.restoreVideoAspect(savedFraming.first, savedFraming.second, showUpdate = false)
                     } else {
                       viewModel.restoreSavedVideoAspect(showUpdate = false)
@@ -1134,12 +1138,14 @@ class PlayerActivity :
                   }
                   // Pan normalization uses the restored aspect and the visible (not parked) zoom.
                   viewModel.restoreMpvFraming(savedTransform)
-                  if (source.pending && framingRestore.pendingFor(PlaybackSession.state.value) != null) {
+                  val restoredAspect = viewModel.aspectForPersistence()
+                  if (restoredAspect == null || ((source.pending || savedFraming == null) &&
+                      framingRestore.pendingFor(PlaybackSession.state.value) != null)) {
                     // The live snapshot is safe to display, not to persist over unread settings.
                     resumeFramingRestore(generation, state.mediaId)
                   } else {
                     framingRestore.restoredAfterRestart(
-                      PlaybackSession.state.value, generation, state.mediaId, viewModel.aspectForPersistence(), source.request,
+                      PlaybackSession.state.value, generation, state.mediaId, restoredAspect, source.request,
                     )
                   }
                   viewModel.restoreABLoopState(loopState)
@@ -5243,7 +5249,7 @@ class PlayerActivity :
   internal fun noteUserAspectChange() {
     userAspectChangeGeneration++
     if (activeEngineMode == PlaybackEngineMode.MPV && ownsPlaybackSession()) {
-      framingRestore.aspectEdited(PlaybackSession.state.value, viewModel.aspectForPersistence())
+      viewModel.aspectForPersistence()?.let { framingRestore.aspectEdited(PlaybackSession.state.value, it) }
       onMpvFramingChanged()
     }
     val visiblePlaybackGeneration =
@@ -8436,7 +8442,7 @@ class PlayerActivity :
       val framing = framingRestore.stateFor(sessionState)
       val aspectRevision = userAspectChangeGeneration
       val expectedVideoZoom = if (cropActive) viewModel.manualCropZoom else viewModel.videoZoom.value
-      val (expectedVideoAspect, expectedCustomAspectRatio) = viewModel.aspectForPersistence()
+      val expectedAspect = viewModel.aspectForPersistence()
       val expectedSubtitleState = viewModel.snapshotExternalSubtitleState() ?: return
       val pendingTracksValid =
         pendingSharedTrackMediaId == expectedSaveId &&
@@ -8465,8 +8471,7 @@ class PlayerActivity :
               cropActive = cropActive,
               framing = framing,
               fallbackVideoZoom = expectedVideoZoom,
-              videoAspect = expectedVideoAspect,
-              customAspectRatio = expectedCustomAspectRatio,
+              persistedAspect = expectedAspect,
               expectedSubtitleState = expectedSubtitleState,
               usePendingTrackSelections = pendingTracksValid,
               pendingAudioSelection = expectedPendingAudio,
@@ -8670,8 +8675,7 @@ class PlayerActivity :
     cropActive: Boolean,
     framing: MpvFramingRestore.State?,
     fallbackVideoZoom: Float?,
-    videoAspect: String,
-    customAspectRatio: Float,
+    persistedAspect: Pair<String, Float>?,
     expectedSubtitleState: PlayerViewModel.ExternalSubtitleStateSnapshot,
     usePendingTrackSelections: Boolean,
     pendingAudioSelection: String?,
@@ -8763,9 +8767,9 @@ class PlayerActivity :
         cropActive -> fallbackVideoZoom
         else -> zoom?.toFloat() ?: fallbackVideoZoom
       },
-      videoPresentationIsKnown = framing == null || framing.aspect != null,
-      videoAspect = videoAspect,
-      customAspectRatio = customAspectRatio,
+      videoPresentationIsKnown = persistedAspect != null && (framing == null || framing.aspect != null),
+      videoAspect = persistedAspect?.first ?: VideoAspect.Fit.name,
+      customAspectRatio = persistedAspect?.second ?: -1f,
       sid = sid ?: -1,
       secondarySid = secondarySid ?: -1,
       subDelayMs = ((subDelay ?: 0.0) * MILLISECONDS_TO_SECONDS).toInt(),
@@ -8863,9 +8867,9 @@ class PlayerActivity :
         viewModel.dynamicCropApplies() -> viewModel.manualCropZoom
         else -> zoom?.toFloat() ?: viewModel.videoZoom.value
       },
-      videoPresentationIsKnown = framing == null || framing.aspect != null,
-      videoAspect = persistedAspect.first,
-      customAspectRatio = persistedAspect.second,
+      videoPresentationIsKnown = persistedAspect != null && (framing == null || framing.aspect != null),
+      videoAspect = persistedAspect?.first ?: VideoAspect.Fit.name,
+      customAspectRatio = persistedAspect?.second ?: -1f,
       sid = sid ?: -1,
       secondarySid = secondarySid ?: -1,
       subDelayMs = ((subDelay ?: 0.0) * MILLISECONDS_TO_SECONDS).toInt(),
@@ -9129,7 +9133,8 @@ class PlayerActivity :
           val savedState = requireNotNull(state)
           viewModel.restoreVideoAspect(savedState.videoAspect, savedState.customAspectRatio, showUpdate = false)
         }
-        viewModel.aspectForPersistence()
+        // A completed lookup without a saved aspect uses the per-video default.
+        viewModel.aspectForPersistence() ?: (VideoAspect.Fit.name to -1f)
       },
     )
     onMpvFramingChanged()

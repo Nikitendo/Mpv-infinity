@@ -145,6 +145,33 @@ class MpvInterpolationRestartTransactionTest {
     }
   }
 
+  @Test fun secondShortcutSurvivesAnInterruptedReloadAndLateCleanup() = runBlocking {
+    val video = snapshot()
+    val session = PlaybackSessionState(
+      generation = video.sessionGeneration, activeGeneration = video.sessionGeneration,
+      phase = PlaybackPhase.READY, currentItem = PlaybackItem(video.mediaId, "file:///episode.mkv"),
+    )
+    val next = session.copy(generation = 42L, activeGeneration = 42L)
+    val restore = MpvFramingRestore()
+    val source = checkNotNull(restore.restartSource(session, 0.4f, "Fit" to -1f))
+    source.request.interpolationDeferred = true
+    val host = Host().apply {
+      onLoad = { restore.carryForRestart(source, 42L, video.mediaId, 0.4f) }
+      onRestore = {
+        requestedConfiguration = "interpolation=no"
+        restore.queueInterpolation(next)
+        current = false
+      }
+    }
+    assertFalse(MpvInterpolationRestartTransaction.run(video, host) { fail("lost ownership") })
+    assertNotEquals(host.actualConfiguration, host.requestedConfiguration)
+    assertNotNull(restore.deferredFor(next))
+    source.request.interpolationDeferred = false
+    restore.queueInterpolation(next)
+    assertNotNull(restore.deferredFor(next))
+    assertNull(restore.deferredFor(next.copy(generation = 43L, activeGeneration = 43L)))
+  }
+
   @Test fun interpolationCanRestartWhileCropStillHasNoSavedFraming() = runBlocking {
     val video = snapshot().copy(doubleProperties = mapOf("video-zoom" to 0.0))
     val session = PlaybackSessionState(

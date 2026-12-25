@@ -83,9 +83,15 @@ internal class MpvFramingRestore {
   fun deferredFor(session: PlaybackSessionState): Request? =
     stateFor(session)?.request?.takeIf { it.interpolationDeferred }
 
+  // A second tap can also arrive after confirmation, while the first job
+  // is still releasing the core. Keep the latest choice for the next owner.
+  fun queueInterpolation(session: PlaybackSessionState) {
+    stateFor(session)?.request?.interpolationDeferred = true
+  }
+
   // Service-only playback may have no database request. Give the live load an
   // identity too, without starting a lookup or treating temporary Fit as manual.
-  fun restartSource(session: PlaybackSessionState, zoom: Float?, aspect: Pair<String, Float>): State? {
+  fun restartSource(session: PlaybackSessionState, zoom: Float?, aspect: Pair<String, Float>?): State? {
     if (!session.readyForCrop) return null
     // A failed freeze must not leave a previously untracked renderer with
     // permanently unread settings. Only seed fields when no lookup was started.
@@ -194,7 +200,21 @@ internal class MpvFramingRestore {
     }
   }
 
+  // Between reservation and START_FILE only a carried replacement can
+  // receive a pinch. Keep it for replay without making the renderer readable.
+  fun reservedFor(session: PlaybackSessionState): State? = current?.takeIf {
+    session.phase == PlaybackPhase.LOADING && session.activeGeneration != session.generation &&
+      it.pending && it.request.generation == session.generation && it.request.mediaId == session.currentItem?.stableId
+  }
+
   fun zoomEdited(session: PlaybackSessionState, zoom: Float? = null) {
+    if (zoom != null) {
+      while (true) {
+        val reserved = reservedFor(session) ?: break
+        val updated = reserved.copy(zoomForRestart = zoom, zoomRevision = reserved.zoomRevision + 1)
+        if (stateRef.compareAndSet(reserved, updated)) return
+      }
+    }
     edit(session) {
       it.copy(zoomKnown = true, zoomForRestart = zoom ?: it.zoomForRestart, zoomRevision = it.zoomRevision + 1)
     }

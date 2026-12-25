@@ -538,6 +538,46 @@ class NativeDynamicCropTest {
     assertNull(restore.deferredFor(reopened))
   }
 
+  @Test fun untrackedCropRestartDistinguishesUnreadAspectFromManualFit() {
+    val session = videoSession()
+    val next = session.copy(generation = 14L, activeGeneration = 14L)
+    for (manual in listOf(null, "Fit" to -1f)) {
+      val restore = MpvFramingRestore()
+      val source = checkNotNull(restore.restartSource(session, 0.4f, manual))
+      assertFalse(source.started)
+      assertEquals(manual, source.aspect)
+      restore.carryForRestart(source, 14L, "episode", 0.4f, manual)
+      val applied = mutableListOf<Pair<String, Float>>()
+      restore.replay(next, { applied += it }) { assertEquals(0.4f, it) }
+      assertEquals(listOfNotNull(manual), applied)
+      assertEquals(manual != null, restore.canCapture(next))
+      if (manual == null) {
+        val pending = checkNotNull(restore.pendingFor(next))
+        restore.finish(pending, next, true, { error("zoom already replayed") }, { "Crop" to -1f })
+        assertEquals("Crop" to -1f, restore.stateFor(next)?.aspect)
+      }
+    }
+  }
+
+  @Test fun pinchBeforeStartFileSurvivesReattachmentWithoutPublishingTheRetiredRenderer() {
+    val session = videoSession()
+    val reserved = session.copy(generation = 14L, phase = PlaybackPhase.LOADING)
+    val next = reserved.copy(activeGeneration = 14L)
+    val restore = MpvFramingRestore()
+    val source = checkNotNull(restore.restartSource(session, 0.4f, "Fit" to -1f))
+    assertNull(restore.reservedFor(reserved))
+    restore.carryForRestart(source, 14L, "episode", 0.4f)
+    restore.zoomEdited(reserved, 0.8f)
+    restore.zoomEdited(reserved.copy(currentItem = PlaybackItem("other", "file:///other")), 0.1f)
+    restore.zoomEdited(reserved.copy(generation = 15L), 0.2f)
+    assertNull(restore.stateFor(reserved))
+    assertFalse(checkNotNull(restore.stateFor(next)).zoomKnown)
+    val applied = mutableListOf<Float>()
+    repeat(2) { restore.replay(next, {}) { applied += it } }
+    assertEquals(listOf(0.8f), applied)
+    assertTrue(checkNotNull(restore.stateFor(next)).complete)
+  }
+
   @Test fun readyReplacementCannotCaptureDefaultsBeforeReplayEvenAfterOneGesture() {
     val session = videoSession()
     val next = session.copy(generation = 14L, activeGeneration = 14L)

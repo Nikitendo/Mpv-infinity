@@ -6882,9 +6882,10 @@ class PlayerViewModel(
     playerPreferences.dynamicCrop.get() && (isNativeEngineActive() ||
       !MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.DYNAMIC_CROP))
 
-  internal fun aspectForPersistence(): Pair<String, Float> =
-    savedManualAspect?.takeIf { dynamicCropApplies() && playerPreferences.rememberVideoAspectPerVideo.get() }
-      ?: (_videoAspect.value.name to _currentAspectRatio.value.toFloat())
+  // Crop displays Fit even when this video's manual aspect has never been read.
+  internal fun aspectForPersistence(): Pair<String, Float>? =
+    if (dynamicCropApplies() && playerPreferences.rememberVideoAspectPerVideo.get()) savedManualAspect
+    else _videoAspect.value.name to _currentAspectRatio.value.toFloat()
 
   private fun syncDynamicCrop() {
     val enabled = dynamicCropApplies()
@@ -7458,9 +7459,13 @@ class PlayerViewModel(
     if (saved != null) applyVideoZoom(saved)
   }
 
-  // During core replacement there is no active item to receive or publish a pinch.
-  private fun canEditCropZoom(): Boolean =
-    isNativeEngineActive() || !dynamicCropApplies() || PlaybackSession.state.value.readyForCrop
+  private fun canEditCropZoom(): Boolean {
+    if (isNativeEngineActive()) return true
+    val session = PlaybackSession.state.value
+    if (dynamicCropApplies()) return session.readyForCrop
+    return session.phase != PlaybackPhase.LOADING || session.generation == session.activeGeneration ||
+      PlaybackStateSaveCoordinator.framingRestore.reservedFor(session) != null
+  }
 
   fun setVideoZoom(zoom: Float) {
     if (!canEditCropZoom()) return
