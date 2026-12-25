@@ -17,9 +17,19 @@ import kotlinx.coroutines.sync.withLock
  * No Activity, renderer or database job is retained across a handoff.
  */
 internal class MpvFramingRestore {
-  class Request(val generation: Long, val mediaId: String, val legacyId: String?) {
-    // Main only. A replacement screen can resume the shortcut for this exact load.
-    var interpolationDeferred = false
+  // Only an explicit renderer restart shares the shortcut with its successor.
+  // The worker transfers the reference. Only Main reads or changes the flag.
+  class Interpolation { var deferred = false }
+
+  class Request(
+    val generation: Long,
+    val mediaId: String,
+    val legacyId: String?,
+    private val interpolation: Interpolation = Interpolation(),
+  ) {
+    var interpolationDeferred by interpolation::deferred
+
+    fun successor(generation: Long) = Request(generation, mediaId, legacyId, interpolation)
   }
 
   // The request identifies the load, not a particular Activity or a particular
@@ -32,6 +42,7 @@ internal class MpvFramingRestore {
     // Keep an edit across a core replacement. Until replay, the new renderer's
     // zoom is not authoritative, even if the previous renderer knew the value.
     val zoomForRestart: Float? = null,
+    val zoomRevision: Long = 0L,
   ) {
     val complete get() = zoomKnown && aspect != null
     val pending get() = started && !complete
@@ -50,9 +61,19 @@ internal class MpvFramingRestore {
 
   // A same-file renderer restart replays live settings instead of reading Room.
   // Publish both fields together, so a later edit cannot hide the other field.
-  fun restoredAfterRestart(session: PlaybackSessionState, generation: Long, id: String, aspect: Pair<String, Float>) {
+  fun restoredAfterRestart(
+    session: PlaybackSessionState,
+    generation: Long,
+    id: String,
+    aspect: Pair<String, Float>,
+    source: Request? = null,
+  ) {
     if (!session.hasActiveItem(generation, id)) return
-    edit(session) { State(Request(generation, id, null), started = true, zoomKnown = true, aspect = aspect) }
+    val origin = source?.takeIf { it.mediaId == id && it.generation < generation }
+    edit(session) {
+      val request = origin?.successor(generation) ?: it.request
+      State(request, started = true, zoomKnown = true, aspect = aspect)
+    }
   }
 
   fun pendingFor(session: PlaybackSessionState): Request? =
@@ -67,7 +88,7 @@ internal class MpvFramingRestore {
 
   // Only the explicit same-item restart may transfer an unfinished lookup.
   // A normal reopen of the same URI must start with its own settings.
-  fun carryPendingRead(source: State, generation: Long, mediaId: String, liveZoom: Float) {
+  fun carryPendingRead(source: State, generation: Long, mediaId: String, liveZoom: Float?) {
     val request = source.request
     if (!source.pending || generation <= request.generation || mediaId != request.mediaId) return
     while (true) {
@@ -75,11 +96,19 @@ internal class MpvFramingRestore {
       val earlyEdit = state.request.generation == generation && state.request.mediaId == mediaId && !state.started
       if (state.request !== request && !earlyEdit) return
       val previous = if (earlyEdit) source else state
+      // MPV's synchronous snapshot includes external changes. A gesture or a
+      // completed lookup after that snapshot wins, even for a repeated value.
+      val zoom = when {
+        earlyEdit && state.zoomKnown -> state.zoomForRestart
+        previous.zoomRevision != source.zoomRevision -> previous.zoomForRestart
+        source.zoomKnown -> liveZoom?.takeIf { it.isFinite() } ?: source.zoomForRestart
+        else -> previous.zoomForRestart
+      }
       val next = State(
-        Request(generation, mediaId, request.legacyId), started = true,
+        request.successor(generation), started = true,
         zoomKnown = earlyEdit && state.zoomKnown,
         aspect = state.aspect ?: previous.aspect,
-        zoomForRestart = state.zoomForRestart ?: previous.zoomForRestart ?: liveZoom.takeIf { source.zoomKnown },
+        zoomForRestart = zoom,
       )
       if (stateRef.compareAndSet(state, next)) return
     }
@@ -90,7 +119,7 @@ internal class MpvFramingRestore {
     if (state.zoomKnown) return
     val zoom = state.zoomForRestart ?: return
     apply(zoom)
-    stateRef.compareAndSet(state, state.copy(zoomKnown = true))
+    stateRef.compareAndSet(state, state.copy(zoomKnown = true, zoomRevision = state.zoomRevision + 1))
   }
 
   fun restoreAfterCropDisabled(
@@ -135,7 +164,9 @@ internal class MpvFramingRestore {
   }
 
   fun zoomEdited(session: PlaybackSessionState, zoom: Float? = null) {
-    edit(session) { it.copy(zoomKnown = true, zoomForRestart = zoom) }
+    edit(session) {
+      it.copy(zoomKnown = true, zoomForRestart = zoom ?: it.zoomForRestart, zoomRevision = it.zoomRevision + 1)
+    }
   }
 
   fun aspectEdited(session: PlaybackSessionState, aspect: Pair<String, Float>) {
@@ -146,15 +177,17 @@ internal class MpvFramingRestore {
     request: Request,
     session: PlaybackSessionState,
     ownsSession: Boolean,
-    restoreZoom: () -> Unit,
+    restoreZoom: () -> Float,
     restoreAspect: () -> Pair<String, Float>,
   ) {
     if (!ownsSession) return
     val state = stateFor(session) ?: return
     if (!state.pending || state.request !== request) return
-    if (!state.zoomKnown) restoreZoom()
+    val settled = if (state.zoomKnown) state else state.copy(
+      zoomKnown = true, zoomForRestart = restoreZoom(), zoomRevision = state.zoomRevision + 1,
+    )
     val aspect = state.aspect ?: restoreAspect()
-    stateRef.compareAndSet(state, state.copy(zoomKnown = true, aspect = aspect))
+    stateRef.compareAndSet(state, settled.copy(aspect = aspect))
   }
 }
 

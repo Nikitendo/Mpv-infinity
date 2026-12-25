@@ -2267,7 +2267,7 @@ class PlayerViewModel(
   @Volatile internal var panRevision = 0L
     private set
 
-  private fun noteZoomEdit(zoom: Float? = null) {
+  private fun noteZoomEdit(zoom: Float?) {
     zoomRevision++
     if (!isNativeEngineActive()) {
       PlaybackStateSaveCoordinator.framingRestore.zoomEdited(PlaybackSession.state.value, zoom)
@@ -3101,7 +3101,7 @@ class PlayerViewModel(
     manualCropZoom = saved?.zoom
     savedManualAspect = saved?.manualAspect
     if (saved == null) return
-    PlaybackStateSaveCoordinator.framingRestore.zoomEdited(session)
+    PlaybackStateSaveCoordinator.framingRestore.zoomEdited(session, saved.zoom)
     saved.manualAspect?.let { PlaybackStateSaveCoordinator.framingRestore.aspectEdited(session, it) }
     applyVideoZoom(saved.visibleZoom)
   }
@@ -6951,7 +6951,7 @@ class PlayerViewModel(
     }
     // Turning crop off needs no capture. Invalidate stale snapshots, but don't
     // mark temporary zoom or aspect values as user edits during a restore.
-    if (canCapture) noteZoomEdit() else zoomRevision++
+    if (canCapture) noteZoomEdit(manualCropZoom) else zoomRevision++
     playerPreferences.dynamicCrop.set(enabled)
     syncDynamicCrop()
     if (!enabled) {

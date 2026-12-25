@@ -110,6 +110,41 @@ class MpvInterpolationRestartTransactionTest {
     assertNull(restore.deferredFor(successor))
   }
 
+  @Test fun replacementKeepsTheShortcutUntilConfirmedAndNeverSharesItWithAReopen() = runBlocking {
+    val video = snapshot()
+    val session = PlaybackSessionState(
+      generation = video.sessionGeneration, activeGeneration = video.sessionGeneration,
+      phase = PlaybackPhase.READY, currentItem = PlaybackItem(video.mediaId, "file:///episode.mkv"),
+    )
+    val next = session.copy(generation = 42L, activeGeneration = 42L)
+    for (confirmed in listOf(false, true)) for (pending in listOf(false, true)) {
+      val restore = MpvFramingRestore()
+      val request = checkNotNull(restore.begin(session, video.sessionGeneration, video.mediaId, null))
+      request.interpolationDeferred = true
+      val source = checkNotNull(restore.stateFor(session))
+      val host = Host().apply {
+        restoreAcknowledged = confirmed
+        onLoad = {
+          restore.carryPendingRead(source, 42L, video.mediaId, 0f)
+          assertNotNull(restore.deferredFor(next))
+        }
+        onRestore = {
+          if (!pending) restore.restoredAfterRestart(next, 42L, video.mediaId, "Fit" to -1f, request)
+          assertNotNull(restore.deferredFor(next))
+        }
+      }
+      val result = MpvInterpolationRestartTransaction.run(video, host) { request.interpolationDeferred = false }
+      assertEquals(confirmed, result)
+      assertEquals(!confirmed, restore.deferredFor(next) != null)
+      val reopened = next.copy(generation = 43L, activeGeneration = 43L)
+      val fresh = checkNotNull(restore.begin(reopened, 43L, video.mediaId, null))
+      assertNull(restore.deferredFor(reopened))
+      fresh.interpolationDeferred = true
+      request.interpolationDeferred = false
+      assertSame(fresh, restore.deferredFor(reopened))
+    }
+  }
+
   @Test fun mediaChangedWhileFreezingCannotReconfigureWrongItem() = runBlocking {
     val host = Host().apply { onFreeze = { current = false } }
     assertFalse(MpvInterpolationRestartTransaction.run(snapshot(), host))

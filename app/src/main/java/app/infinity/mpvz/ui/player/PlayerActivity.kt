@@ -935,8 +935,8 @@ class PlayerActivity :
         val loopState = viewModel.abLoopState.value
         val savedFraming = viewModel.aspectForPersistence()
         val capturedWithCrop = viewModel.dynamicCropApplies()
+        val mpvZoom = snapshot.doubleProperties["video-zoom"]?.toFloat()?.takeIf { it.isFinite() }
         val savedTransform = viewModel.currentMpvFraming().let { framing ->
-          val mpvZoom = snapshot.doubleProperties["video-zoom"]?.toFloat()
           if (capturedWithCrop || mpvZoom == null) framing else framing.copy(visibleZoom = mpvZoom)
         }
         val aspect = viewModel.videoAspect.value
@@ -1026,7 +1026,7 @@ class PlayerActivity :
                   onGenerationReserved = { token ->
                     PlaybackStateSaveCoordinator.carryManualCropZoom(state.sessionGeneration, token, item.stableId)
                     if (pending != null) {
-                      framingRestore.carryPendingRead(pending, token, item.stableId, savedTransform.visibleZoom)
+                      framingRestore.carryPendingRead(pending, token, item.stableId, mpvZoom)
                     }
                     loadGeneration = token
                     mpvInterpolationReloadGeneration = token
@@ -1141,7 +1141,7 @@ class PlayerActivity :
                     resumeFramingRestore(generation, state.mediaId)
                   } else {
                     framingRestore.restoredAfterRestart(
-                      PlaybackSession.state.value, generation, state.mediaId, viewModel.aspectForPersistence(),
+                      PlaybackSession.state.value, generation, state.mediaId, viewModel.aspectForPersistence(), framingRequest,
                     )
                   }
                   viewModel.restoreABLoopState(loopState)
@@ -1194,7 +1194,12 @@ class PlayerActivity :
                 }
                 return optionsApplied && pauseRestored
               }
-            }, onApplied = { framingRequest?.interpolationDeferred = false })
+            }, onApplied = {
+              // Only explicit successors share this marker. A normal reopen is independent.
+              if (decoderPreferences.mpvFlowFrameInterpolation.get() == appliedEnabled &&
+                decoderPreferences.mpvFlowTargetFps.get() == appliedFps
+              ) framingRequest?.interpolationDeferred = false
+            })
         } catch (cancelled: CancellationException) {
           throw cancelled
         } catch (error: Throwable) {
@@ -9109,7 +9114,10 @@ class PlayerActivity :
       framingRestore.replayZoom(session, viewModel::restoreVideoZoom)
     }
     framingRestore.finish(request, PlaybackSession.state.value, ownsPlaybackSession(),
-      restoreZoom = { viewModel.restoreVideoZoom(state?.videoZoom ?: playerPreferences.defaultVideoZoom.get()) },
+      restoreZoom = {
+        viewModel.restoreVideoZoom(state?.videoZoom ?: playerPreferences.defaultVideoZoom.get())
+        viewModel.manualCropZoom ?: viewModel.videoZoom.value
+      },
       restoreAspect = {
         restorePerVideoAspectIfCurrent(
           hasSavedState = state != null,
