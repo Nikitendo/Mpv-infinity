@@ -733,18 +733,16 @@ class PlayerActivity :
 
   private var interpolationControlRequestGeneration = 0L
   private var mpvInterpolationRestartJob: Job? = null
-  private var deferredInterpolation: MpvFramingRestore.Request? = null
 
   // Keep the latest preference for this load without holding a restart job
   // open. An engine handoff must never have to join a database read.
   override fun onMpvFramingChanged() {
-    val waiting = deferredInterpolation ?: return
-    val current = framingRestore.stateFor(PlaybackSession.state.value)
-    if (current != null && current.request === waiting && current.pending) return
-    if (current != null && current.request === waiting && current.complete && ownsPlaybackSession()) {
-      requestMpvInterpolationRestart()
-    }
-    deferredInterpolation = null
+    val session = PlaybackSession.state.value
+    if (!ownsPlaybackSession() || isFinishing || isDestroyed || !session.readyForCrop ||
+      framingRestore.deferredFor(session) == null ||
+      framingRestore.mustWaitForFraming(session, failedFramingRead, viewModel.dynamicCropApplies())
+    ) return
+    requestMpvInterpolationRestart()
   }
 
   private val mpvInterpolationNativeWork = MpvNativeWork()
@@ -756,7 +754,7 @@ class PlayerActivity :
   fun applyInterpolationPreferencesFromControls() {
     if (!ownsPlaybackSession() || isFinishing || isDestroyed) return
     interpolationControlRequestGeneration++
-    deferredInterpolation = null // A new shortcut supersedes any deferred one.
+    framingRestore.deferredFor(PlaybackSession.state.value)?.interpolationDeferred = false
     if (!isNativeEngineActive()) {
       requestMpvInterpolationRestart()
       return
@@ -867,7 +865,7 @@ class PlayerActivity :
   /** Only the interpolation shortcuts have permission to recreate MPV. Never used by Native. */
   private fun requestMpvInterpolationRestart() {
     if (activeEngineMode != PlaybackEngineMode.MPV || mpvInterpolationRestartJob?.isActive == true) return
-    val releasedLoad = deferredInterpolation
+    val releasedLoad = framingRestore.deferredFor(PlaybackSession.state.value)
     val shortcut = interpolationControlRequestGeneration
     mpvInterpolationRestartJob = lifecycleScope.launch {
       // Coalesce taps before touching the core. Once a transaction starts, finish restoration
@@ -879,6 +877,14 @@ class PlayerActivity :
         val targetFps = decoderPreferences.mpvFlowTargetFps.get()
         if (!ownsPlaybackSession() || isFinishing || isDestroyed ||
           activeEngineMode != PlaybackEngineMode.MPV) return@launch
+        val session = PlaybackSession.state.value
+        val item = session.currentItem ?: return@launch
+        // Consume only after debounce so a new owner can still pick up the request.
+        if (expectedLoad != null && shortcut == interpolationControlRequestGeneration &&
+          framingRestore.deferredFor(session) !== expectedLoad
+        ) return@launch
+        expectedLoad?.interpolationDeferred = false
+        expectedLoad = null
         if (MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.FRAME_INTERPOLATION)) {
           Log.i(TAG, "Interpolation preference saved; MPV configuration owns the effective setting")
           return@launch
@@ -887,17 +893,10 @@ class PlayerActivity :
           Log.i(TAG, "MPV interpolation options already configured; synthesis not inferred from options")
           return@launch
         }
-        val session = PlaybackSession.state.value
-        val item = session.currentItem ?: return@launch
-        // Reopening even the same file creates a different load. Only a new
-        // shortcut can retarget the debounce. Further iterations follow our own restart.
-        if (expectedLoad != null && shortcut == interpolationControlRequestGeneration &&
-          framingRestore.stateFor(session)?.request !== expectedLoad
-        ) return@launch
-        expectedLoad = null
         // Completion re-enters this path and reads the latest preference pair.
-        deferredInterpolation = framingRestore.pendingFor(session)
-        if (deferredInterpolation != null) {
+        val pending = framingRestore.pendingFor(session)
+        if (framingRestore.mustWaitForFraming(session, failedFramingRead, viewModel.dynamicCropApplies())) {
+          pending?.interpolationDeferred = true
           retryFailedFramingRead()
           Toast.makeText(this@PlayerActivity, R.string.ui_loading_video_info, Toast.LENGTH_SHORT).show()
           return@launch
@@ -1023,6 +1022,7 @@ class PlayerActivity :
                   positionRestoreOverride = PlaybackPositionRestoreOverride(state.positionSeconds, paused = true),
                   onGenerationReserved = { token ->
                     PlaybackStateSaveCoordinator.carryManualCropZoom(state.sessionGeneration, token, item.stableId)
+                    if (pending != null) framingRestore.carryFailedRead(pending, token, item.stableId)
                     loadGeneration = token
                     mpvInterpolationReloadGeneration = token
                     mpvAspectLoadRequestGeneration[token] = request
@@ -1131,9 +1131,14 @@ class PlayerActivity :
                   }
                   // Pan normalization uses the restored aspect and the visible (not parked) zoom.
                   viewModel.restoreMpvFraming(savedTransform)
-                  framingRestore.restoredAfterRestart(
-                    PlaybackSession.state.value, generation, state.mediaId, viewModel.aspectForPersistence(),
-                  )
+                  if (pending != null && framingRestore.pendingFor(PlaybackSession.state.value) != null) {
+                    // The live snapshot is safe to display, not to persist over unread settings.
+                    resumeFramingRestore(generation, state.mediaId)
+                  } else {
+                    framingRestore.restoredAfterRestart(
+                      PlaybackSession.state.value, generation, state.mediaId, viewModel.aspectForPersistence(),
+                    )
+                  }
                   viewModel.restoreABLoopState(loopState)
                   true
                 }
@@ -2192,7 +2197,7 @@ class PlayerActivity :
           if (!isCurrentHandoffRequest()) return@collect
           mpvInterpolationRestartJob?.join()
           if (!isCurrentHandoffRequest()) return@collect
-          deferredInterpolation = null
+          framingRestore.deferredFor(PlaybackSession.state.value)?.interpolationDeferred = false
           nativeInterpolationRestartJob?.join()
           if (!isCurrentHandoffRequest()) return@collect
           engineHandoffJob?.cancel()
@@ -5043,8 +5048,10 @@ class PlayerActivity :
           framingRestore.pendingFor(PlaybackSession.state.value) === pending
         ) {
           failedFramingRead = pending
-          if (deferredInterpolation === pending) {
+          if (pending.interpolationDeferred && viewModel.dynamicCropApplies()) {
             Toast.makeText(this@PlayerActivity, R.string.toast_interpolation_restart_failed, Toast.LENGTH_LONG).show()
+          } else {
+            onMpvFramingChanged()
           }
         }
         return@launch
@@ -5073,6 +5080,10 @@ class PlayerActivity :
     mediaIdentifier = currentItem.stableId
     currentPlayableUri = currentItem.playableUri
     isReady = sessionState.phase == PlaybackPhase.READY || sessionState.phase == PlaybackPhase.BACKGROUND
+    // A replacement screen attaching to a live load won't receive FILE_LOADED again.
+    if (isReady && sessionState.hasActiveItem(sessionState.generation, mediaIdentifier)) {
+      activeSaveMediaIdentifier = mediaIdentifier
+    }
     player.isExiting = false
     PlaybackSession.markForeground()
 
@@ -5108,6 +5119,7 @@ class PlayerActivity :
     resumeFramingRestore(sessionState.generation, currentItem.stableId)
     if (isReady) {
       viewModel.onVideoLoadCompleted()
+      onMpvFramingChanged()
     } else {
       // Notification re-entry can legitimately attach while mpv is still opening a remote file.
       // Transfer timeout ownership to this Activity so destroying the old screen cannot leave the
@@ -5204,9 +5216,12 @@ class PlayerActivity :
 
   private fun beginMediaRequest(): Boolean =
     PlaybackActivityOwner.beginRequest(playbackOwnerToken) {
+      // The first request on a replacement Activity may attach to the same live load.
+      if (mediaRequestGeneration != 0L) {
+        framingRestore.deferredFor(PlaybackSession.state.value)?.interpolationDeferred = false
+      }
       mediaRequestGeneration++
       pendingInitialM3uExpansion = false
-      deferredInterpolation = null
       mpvAspectLoadRequestGeneration.clear()
       glassMediaGeneration++
       manualOrientationOverride = false
@@ -7723,6 +7738,7 @@ class PlayerActivity :
           isReady = true
         }
         viewModel.onVideoLoadCompleted()
+        onMpvFramingChanged()
       }
 
 
@@ -9506,7 +9522,7 @@ class PlayerActivity :
         ?: extractUriFromIntent(this.intent)?.toString()
     val previouslyLoadedTorrentFileIndex = this.intent.getIntExtra("torrent_file_index", -1)
     val previousItemWasReady = isReady
-    val previousInterpolation = deferredInterpolation
+    val previousInterpolation = framingRestore.deferredFor(PlaybackSession.state.value)
 
     setIntent(intent)
     applyInitialVideoOrientation(intent)
@@ -9645,9 +9661,10 @@ class PlayerActivity :
         // beginMediaRequest invalidates pending work. This branch retains the
         // live renderer, so keep its request only if the exact load survived.
         if (previousInterpolation != null && activeEngineMode == PlaybackEngineMode.MPV &&
-          framingRestore.pendingFor(PlaybackSession.state.value) === previousInterpolation
+          framingRestore.stateFor(PlaybackSession.state.value)?.request === previousInterpolation
         ) {
-          deferredInterpolation = previousInterpolation
+          previousInterpolation.interpolationDeferred = true
+          onMpvFramingChanged()
         }
         // Just ensure the player is visible
         if (isBackgroundPlaybackEnabled()) {

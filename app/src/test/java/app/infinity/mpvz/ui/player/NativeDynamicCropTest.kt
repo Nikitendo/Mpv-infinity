@@ -451,32 +451,105 @@ class NativeDynamicCropTest {
     assertTrue(capture.contains("if (enabled && !canCapture)"))
     assertTrue(toggle.contains("if (canCapture) noteZoomEdit() else zoomRevision++"))
     val disable = toggle.substringAfter("if (!enabled) {", "")
-    assertFalse(toggle.substringBefore("if (!enabled) {").contains("restoreManualCropZoom()"))
-    assertTrue(disable.trimStart().startsWith("restoreManualCropZoom()"))
-    val parked = disable.substringAfter("restoreVideoAspect(saved.first, saved.second)", "")
-      .substringBefore("} else {")
-    assertTrue(parked.contains("!canCapture && framingRestore.pendingFor(session) != null"))
-    assertTrue(parked.contains("framingRestore.aspectEdited(session, saved)"))
-    assertTrue(parked.contains("hostOrNull?.onMpvFramingChanged()"))
+    assertFalse(toggle.substringBefore("if (!enabled) {").contains("restoreManualCropZoom"))
+    assertTrue(disable.contains("restoreZoom = ::restoreManualCropZoom"))
     assertTrue(toggle.contains("if (canCapture) hostOrNull?.onVideoAspectChanged() else hostOrNull?.retryFailedFramingRead()"))
     val fixed = vm.substringAfter("fun setAutoCropBlackBars(").substringBefore("playerPreferences.autoCropBlackBars.set(enabled)")
     assertTrue(fixed.contains("setDynamicCrop(false)"))
   }
 
-  @Test fun aRestoredManualAspectSurvivesALateReadWithoutSuppressingMissingZoom() {
+  @Test fun disablingCropNotifiesTheHostAfterRestoringTheManualAspectAndPreservesMissingZoom() {
     val session = videoSession()
     val manual = "Fit" to 2.39f
     for (zoomKnown in listOf(false, true)) {
       val restore = MpvFramingRestore()
       val pending = checkNotNull(restore.begin(session, 12L, "episode", null))
       if (zoomKnown) restore.zoomEdited(session)
-      restore.aspectEdited(session, manual)
+      val events = mutableListOf<String>()
+      restore.restoreAfterCropDisabled(
+        pendingSession = session,
+        manualAspect = manual,
+        restoreZoom = { events += "zoom" },
+        restoreAspect = { assertEquals(manual, it); events += "aspect" },
+        onFramingChanged = {
+          assertEquals(manual, restore.stateFor(session)?.aspect)
+          events += "notified"
+        },
+      )
+      assertEquals(listOf("zoom", "aspect", "notified"), events)
       assertEquals(zoomKnown, restore.canCapture(session))
       var zoomReads = 0
       restore.finish(pending, session, true, { zoomReads++ }, { "Stretch" to -1f })
       assertEquals(if (zoomKnown) 0 else 1, zoomReads)
       assertEquals(manual, restore.stateFor(session)?.aspect)
       assertNull(restore.pendingFor(session))
+    }
+  }
+
+  @Test fun disablingCropWithoutAParkedAspectOrWithNativeDoesNotSettleAnMpvRead() {
+    val session = videoSession()
+    for (native in listOf(false, true)) {
+      val restore = MpvFramingRestore()
+      val pending = checkNotNull(restore.begin(session, 12L, "episode", null))
+      val manual = if (native) "Fit" to 1.85f else null
+      var zoomRestored = false
+      restore.restoreAfterCropDisabled(
+        pendingSession = session.takeUnless { native },
+        manualAspect = manual,
+        restoreZoom = { zoomRestored = true },
+        restoreAspect = { assertEquals(manual, it) },
+        onFramingChanged = { fail("Published unrelated aspect") },
+      )
+      assertTrue(zoomRestored)
+      assertNull(restore.stateFor(session)?.aspect)
+      assertSame(pending, restore.pendingFor(session))
+    }
+  }
+
+  @Test fun deferredShortcutFollowsTheExactLoadAcrossOwnersButNotAReopen() {
+    val session = videoSession()
+    val restore = MpvFramingRestore()
+    val request = checkNotNull(restore.begin(session, 12L, "episode", null))
+    request.interpolationDeferred = true
+    val successor = session.copy(phase = PlaybackPhase.BACKGROUND)
+    restore.finish(request, session, false, { fail("lost ownership") }, { error("lost ownership") })
+    assertTrue(restore.mustWaitForFraming(successor, null, cropActive = false))
+    restore.finish(request, successor, true, {}, { "Crop" to -1f })
+    assertSame(request, restore.deferredFor(successor))
+    assertFalse(restore.mustWaitForFraming(successor, null, cropActive = true))
+    val reopened = session.copy(generation = 13L, activeGeneration = 13L)
+    assertNull(restore.deferredFor(reopened))
+    assertNull(restore.deferredFor(session.copy(currentItem = PlaybackItem("other", "file:///other"))))
+    request.interpolationDeferred = false
+    assertNull(restore.deferredFor(successor))
+    restore.begin(reopened, 13L, "episode", null)
+    assertTrue(restore.mustWaitForFraming(reopened, request, cropActive = false))
+  }
+
+  @Test fun failedReadAllowsLiveRestartOnlyWithoutCropAndKeepsUnknownFieldsProtected() {
+    val session = videoSession()
+    val next = session.copy(generation = 14L, activeGeneration = 14L)
+    for (zoomKnown in listOf(true, false)) {
+      val restore = MpvFramingRestore()
+      val failed = checkNotNull(restore.begin(session, 12L, "episode", "legacy"))
+      if (zoomKnown) restore.zoomEdited(session) else restore.aspectEdited(session, "Crop" to -1f)
+      assertTrue(restore.mustWaitForFraming(session, failed, cropActive = true))
+      assertFalse(restore.mustWaitForFraming(session, failed, cropActive = false))
+      restore.carryFailedRead(failed, 14L, "other")
+      assertSame(failed, restore.pendingFor(session))
+      restore.carryFailedRead(failed, 14L, "episode")
+      val retry = checkNotNull(restore.pendingFor(next))
+      assertNotSame(failed, retry)
+      assertEquals("legacy", retry.legacyId)
+      assertFalse(restore.canCapture(next))
+      assertNull(restore.deferredFor(next))
+      restore.carryFailedRead(failed, 15L, "episode")
+      assertSame(retry, restore.pendingFor(next))
+      var zoomReads = 0
+      restore.finish(retry, next, true, { zoomReads++ }, { "Fit" to 2.39f })
+      assertEquals(if (zoomKnown) 0 else 1, zoomReads)
+      assertEquals(if (zoomKnown) "Fit" to 2.39f else "Crop" to -1f, restore.stateFor(next)?.aspect)
+      assertTrue(restore.canCapture(next))
     }
   }
 

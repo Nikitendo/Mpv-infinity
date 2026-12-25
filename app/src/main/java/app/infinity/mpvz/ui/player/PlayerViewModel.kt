@@ -6955,20 +6955,17 @@ class PlayerViewModel(
     playerPreferences.dynamicCrop.set(enabled)
     syncDynamicCrop()
     if (!enabled) {
-      restoreManualCropZoom()
       val saved = savedManualAspect
       savedManualAspect = null
-      if (saved != null && playerPreferences.rememberVideoAspectPerVideo.get()) {
-        restoreVideoAspect(saved.first, saved.second)
-        // A parked aspect belongs to this load. A late read may still supply
-        // zoom, but must not replace the manual aspect with an older value.
-        if (!canCapture && framingRestore.pendingFor(session) != null) {
-          framingRestore.aspectEdited(session, saved)
-          hostOrNull?.onMpvFramingChanged()
-        }
-      } else {
-        restoreSavedVideoAspect()
-      }
+      framingRestore.restoreAfterCropDisabled(
+        pendingSession = session.takeUnless { canCapture },
+        manualAspect = saved?.takeIf { playerPreferences.rememberVideoAspectPerVideo.get() },
+        restoreZoom = ::restoreManualCropZoom,
+        restoreAspect = { aspect ->
+          if (aspect != null) restoreVideoAspect(aspect.first, aspect.second) else restoreSavedVideoAspect()
+        },
+        onFramingChanged = { hostOrNull?.onMpvFramingChanged() },
+      )
     }
     if (canCapture) hostOrNull?.onVideoAspectChanged() else hostOrNull?.retryFailedFramingRead()
   }

@@ -17,7 +17,10 @@ import kotlinx.coroutines.sync.withLock
  * No Activity, renderer or database job is retained across a handoff.
  */
 internal class MpvFramingRestore {
-  class Request(val generation: Long, val mediaId: String, val legacyId: String?)
+  class Request(val generation: Long, val mediaId: String, val legacyId: String?) {
+    // Main only. A replacement screen can resume the shortcut for this exact load.
+    var interpolationDeferred = false
+  }
 
   // The request identifies the load, not a particular Activity or a particular
   // revision of the user's choices. A zoom edit settles only zoom and vice versa.
@@ -31,7 +34,10 @@ internal class MpvFramingRestore {
     val pending get() = started && !complete
   }
 
-  @Volatile private var current: State? = null
+  private val stateRef = AtomicReference<State?>()
+  private var current: State?
+    get() = stateRef.get()
+    set(value) = stateRef.set(value)
 
   fun stateFor(session: PlaybackSessionState): State? =
     current?.takeIf { session.hasActiveItem(it.request.generation, it.request.mediaId) }
@@ -50,6 +56,38 @@ internal class MpvFramingRestore {
 
   fun pendingFor(session: PlaybackSessionState): Request? =
     stateFor(session)?.takeIf { it.pending }?.request
+
+  fun deferredFor(session: PlaybackSessionState): Request? =
+    stateFor(session)?.request?.takeIf { it.interpolationDeferred }
+
+  // Only a failed lookup with crop off can use live renderer geometry.
+  // A slow read or a parked crop transform still needs the original settings.
+  fun mustWaitForFraming(session: PlaybackSessionState, failed: Request?, cropActive: Boolean): Boolean {
+    val pending = pendingFor(session) ?: return false
+    return cropActive || pending !== failed
+  }
+
+  // The load worker reserves the replacement generation before FILE_LOADED.
+  // Keep unknown fields protected from saves until the new owner retries the read.
+  fun carryFailedRead(failed: Request, generation: Long, mediaId: String) {
+    val state = current ?: return
+    if (state.request !== failed || !state.pending || generation <= failed.generation || mediaId != failed.mediaId) return
+    stateRef.compareAndSet(state, state.copy(request = Request(generation, mediaId, failed.legacyId)))
+  }
+
+  fun restoreAfterCropDisabled(
+    pendingSession: PlaybackSessionState?,
+    manualAspect: Pair<String, Float>?,
+    restoreZoom: () -> Unit,
+    restoreAspect: (Pair<String, Float>?) -> Unit,
+    onFramingChanged: () -> Unit,
+  ) {
+    restoreZoom()
+    restoreAspect(manualAspect)
+    if (manualAspect == null || pendingSession == null || pendingFor(pendingSession) == null) return
+    aspectEdited(pendingSession, manualAspect)
+    onFramingChanged()
+  }
 
   fun begin(session: PlaybackSessionState, generation: Long, id: String, legacyId: String?): Request? {
     if (!session.hasActiveItem(generation, id)) return null
