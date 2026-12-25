@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: PolyForm-Noncommercial-1.0.0 */
 package app.infinity.mpvz.ui.player
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Test
@@ -170,6 +173,35 @@ class MpvInterpolationRestartTransactionTest {
     restore.queueInterpolation(next)
     assertNotNull(restore.deferredFor(next))
     assertNull(restore.deferredFor(next.copy(generation = 43L, activeGeneration = 43L)))
+  }
+
+  @Test fun sameItemReentryRetriesOnlyTheStillPendingShortcutAfterCleanup() = runBlocking {
+    val video = snapshot()
+    val session = PlaybackSessionState(
+      generation = video.sessionGeneration, activeGeneration = video.sessionGeneration,
+      phase = PlaybackPhase.READY, currentItem = PlaybackItem(video.mediaId, "file:///episode.mkv"),
+    )
+    val restore = MpvFramingRestore()
+    val request = checkNotNull(restore.begin(session, video.sessionGeneration, video.mediaId, null))
+    suspend fun reenter(duringCleanup: () -> PlaybackSessionState?): Int {
+      val outgoing = Job()
+      var current: PlaybackSessionState? = session
+      var retries = 0
+      request.interpolationDeferred = false // beginMediaRequest
+      val waiter = launch(start = CoroutineStart.UNDISPATCHED) {
+        restore.retryInterpolationOnReentry(request, outgoing, { current }) { retries++ }
+      }
+      assertSame(request, restore.deferredFor(session))
+      assertEquals(0, retries)
+      current = duringCleanup()
+      outgoing.complete()
+      waiter.join()
+      return retries
+    }
+    assertEquals(1, reenter { session })
+    assertEquals(0, reenter { null })
+    assertEquals(0, reenter { session.copy(generation = 42L, activeGeneration = 42L) })
+    assertEquals(0, reenter { request.interpolationDeferred = false; session })
   }
 
   @Test fun interpolationCanRestartWhileCropStillHasNoSavedFraming() = runBlocking {

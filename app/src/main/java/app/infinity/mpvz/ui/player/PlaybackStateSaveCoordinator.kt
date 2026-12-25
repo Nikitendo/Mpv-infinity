@@ -8,6 +8,7 @@ package app.infinity.mpvz.ui.player
 
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -87,6 +88,20 @@ internal class MpvFramingRestore {
   // is still releasing the core. Keep the latest choice for the next owner.
   fun queueInterpolation(session: PlaybackSessionState) {
     stateFor(session)?.request?.interpolationDeferred = true
+  }
+
+  // Same-item reentry invalidates the outgoing job's media request. It can
+  // still own the renderer until cleanup finishes, so retry once it exits.
+  suspend fun retryInterpolationOnReentry(
+    request: Request,
+    outgoing: Job?,
+    currentSession: () -> PlaybackSessionState?,
+    retry: () -> Unit,
+  ) {
+    if (stateFor(currentSession() ?: return)?.request !== request) return
+    request.interpolationDeferred = true
+    outgoing?.join()
+    if (deferredFor(currentSession() ?: return) === request) retry()
   }
 
   // Service-only playback may have no database request. Give the live load an

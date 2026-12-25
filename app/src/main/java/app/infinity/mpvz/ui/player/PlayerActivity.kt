@@ -9683,13 +9683,17 @@ class PlayerActivity :
 
       if (alreadyPlayingThisItem) {
         Log.d(TAG, "onNewIntent: same item already playing, skipping reload")
-        // beginMediaRequest invalidates pending work. This branch retains the
-        // live renderer, so keep its request only if the exact load survived.
-        if (previousInterpolation != null && activeEngineMode == PlaybackEngineMode.MPV &&
-          framingRestore.stateFor(PlaybackSession.state.value)?.request === previousInterpolation
-        ) {
-          previousInterpolation.interpolationDeferred = true
-          onMpvFramingChanged()
+        if (previousInterpolation != null && activeEngineMode == PlaybackEngineMode.MPV) {
+          val generation = mediaRequestGeneration
+          val outgoing = mpvInterpolationRestartJob
+          lifecycleScope.launch {
+            framingRestore.retryInterpolationOnReentry(previousInterpolation, outgoing, {
+              PlaybackSession.state.value.takeIf {
+                isCurrentMediaRequest(generation) && mpvInterpolationRestartJob === outgoing &&
+                  activeEngineMode == PlaybackEngineMode.MPV
+              }
+            }, ::onMpvFramingChanged)
+          }
         }
         // Just ensure the player is visible
         if (isBackgroundPlaybackEnabled()) {
