@@ -513,7 +513,6 @@ class NativeDynamicCropTest {
     request.interpolationDeferred = true
     var notifications = 0
     restore.restoreAfterCropDisabled(session, null, {}, { assertNull(it) }) {
-      assertFalse(restore.mustWaitForFraming(session, cropActive = false))
       notifications++
     }
     assertEquals(1, notifications)
@@ -528,21 +527,44 @@ class NativeDynamicCropTest {
     request.interpolationDeferred = true
     val successor = session.copy(phase = PlaybackPhase.BACKGROUND)
     restore.finish(request, session, false, { error("lost ownership") }, { error("lost ownership") })
-    assertTrue(restore.mustWaitForFraming(successor, cropActive = true))
-    assertFalse(restore.mustWaitForFraming(successor, cropActive = false))
     restore.finish(request, successor, true, { 0f }, { "Crop" to -1f })
     assertSame(request, restore.deferredFor(successor))
-    assertFalse(restore.mustWaitForFraming(successor, cropActive = true))
     val reopened = session.copy(generation = 13L, activeGeneration = 13L)
     assertNull(restore.deferredFor(reopened))
     assertNull(restore.deferredFor(session.copy(currentItem = PlaybackItem("other", "file:///other"))))
     request.interpolationDeferred = false
     assertNull(restore.deferredFor(successor))
     restore.begin(reopened, 13L, "episode", null)
-    assertTrue(restore.mustWaitForFraming(reopened, cropActive = true))
+    assertNull(restore.deferredFor(reopened))
   }
 
-  @Test fun unfinishedReadAllowsLiveRestartOnlyWithoutCropAndKeepsUnknownFieldsProtected() {
+  @Test fun readyReplacementCannotCaptureDefaultsBeforeReplayEvenAfterOneGesture() {
+    val session = videoSession()
+    val next = session.copy(generation = 14L, activeGeneration = 14L)
+    val manual = "Fit" to 2.39f
+    for (serviceOnly in listOf(false, true)) for (edit in listOf("none", "zoom", "aspect", "both")) {
+      val restore = MpvFramingRestore()
+      if (!serviceOnly) restore.restoredAfterRestart(session, 12L, "episode", manual)
+      val source = checkNotNull(restore.restartSource(session, 0.8f, manual))
+      assertTrue(source.complete)
+      restore.carryForRestart(source, 14L, "episode", 0.8f, manual)
+      assertFalse(restore.canCapture(next))
+      val zoomEdited = edit == "zoom" || edit == "both"
+      val aspectEdited = edit == "aspect" || edit == "both"
+      if (zoomEdited) restore.zoomEdited(next, 0.3f)
+      if (aspectEdited) restore.aspectEdited(next, "Crop" to -1f)
+      assertEquals(edit == "both", restore.canCapture(next))
+      var zoom: Float? = null
+      var aspect: Pair<String, Float>? = null
+      restore.replay(next, { aspect = it }) { zoom = it }
+      assertEquals(if (zoomEdited) null else 0.8f, zoom)
+      assertEquals(if (aspectEdited) null else manual, aspect)
+      assertTrue(restore.canCapture(next))
+      assertNull(restore.pendingFor(next))
+    }
+  }
+
+  @Test fun unfinishedReadAllowsLiveRestartAndKeepsUnknownFieldsProtected() {
     val session = videoSession()
     val next = session.copy(generation = 14L, activeGeneration = 14L)
     for (zoomKnown in listOf(true, false)) {
@@ -550,22 +572,20 @@ class NativeDynamicCropTest {
       val failed = checkNotNull(restore.begin(session, 12L, "episode", "legacy"))
       if (zoomKnown) restore.zoomEdited(session) else restore.aspectEdited(session, "Crop" to -1f)
       val source = checkNotNull(restore.stateFor(session))
-      assertTrue(restore.mustWaitForFraming(session, cropActive = true))
-      assertFalse(restore.mustWaitForFraming(session, cropActive = false))
-      restore.carryPendingRead(source, 14L, "other", 0.6f)
+      restore.carryForRestart(source, 14L, "other", 0.6f)
       assertSame(failed, restore.pendingFor(session))
-      restore.carryPendingRead(source, 14L, "episode", 0.6f)
+      restore.carryForRestart(source, 14L, "episode", 0.6f)
       val retry = checkNotNull(restore.pendingFor(next))
       assertNotSame(failed, retry)
       assertEquals("legacy", retry.legacyId)
       assertFalse(restore.canCapture(next))
       assertNull(restore.deferredFor(next))
-      restore.carryPendingRead(source, 15L, "episode", 0.6f)
+      restore.carryForRestart(source, 15L, "episode", 0.6f)
       assertSame(retry, restore.pendingFor(next))
       assertFalse(checkNotNull(restore.stateFor(next)).zoomKnown)
       val replayed = mutableListOf<Float>()
-      restore.replayZoom(next) { replayed += it }
-      restore.replayZoom(next) { fail("duplicate replay") }
+      restore.replay(next, {}) { replayed += it }
+      restore.replay(next, {}) { fail("duplicate replay") }
       assertEquals(if (zoomKnown) listOf(0.6f) else emptyList<Float>(), replayed)
       var zoomReads = 0
       restore.finish(retry, next, true, { zoomReads++; 0.2f }, { "Fit" to 2.39f })
@@ -587,7 +607,7 @@ class NativeDynamicCropTest {
         if (editZoom) restore.zoomEdited(next, 0.7f) else restore.aspectEdited(next, aspect)
       }
       if (before) edit()
-      restore.carryPendingRead(source, 14L, "episode", 0f)
+      restore.carryForRestart(source, 14L, "episode", 0f)
       if (!before) edit()
       restore.zoomEdited(session, 1f)
       restore.aspectEdited(session, "Stretch" to -1f)
@@ -596,7 +616,7 @@ class NativeDynamicCropTest {
       val current = checkNotNull(restore.stateFor(next))
       assertEquals(editZoom, current.zoomKnown)
       assertEquals(if (editZoom) null else aspect, current.aspect)
-      restore.replayZoom(next) { fail("Live zoom was never read") }
+      restore.replay(next, {}) { fail("Live zoom was never read") }
       restore.finish(pending, next, true, { assertFalse(editZoom); 0.2f }, { assertTrue(editZoom); aspect })
       assertTrue(checkNotNull(restore.stateFor(next)).complete)
     }
@@ -610,10 +630,10 @@ class NativeDynamicCropTest {
       restore.begin(session, 12L, "episode", null)
       val source = checkNotNull(restore.stateFor(session))
       restore.zoomEdited(session, 0.8f)
-      restore.carryPendingRead(source, 14L, "episode", 0f)
+      restore.carryForRestart(source, 14L, "episode", 0f)
       if (newer) restore.zoomEdited(next, 0.2f)
       val applied = mutableListOf<Float>()
-      restore.replayZoom(next) { applied += it }
+      restore.replay(next, {}) { applied += it }
       assertEquals(if (newer) emptyList<Float>() else listOf(0.8f), applied)
       assertTrue(checkNotNull(restore.stateFor(next)).zoomKnown)
       assertNotNull(restore.pendingFor(next))
@@ -628,9 +648,9 @@ class NativeDynamicCropTest {
     val source = checkNotNull(restore.stateFor(session))
     val aspect = "Fit" to 2.39f
     restore.finish(request, session, true, { 0.65f }, { aspect })
-    restore.carryPendingRead(source, 14L, "episode", 0f)
+    restore.carryForRestart(source, 14L, "episode", 0f)
     val applied = mutableListOf<Float>()
-    restore.replayZoom(next) { applied += it }
+    restore.replay(next, {}) { applied += it }
     assertEquals(listOf(0.65f), applied)
     assertEquals(aspect, restore.stateFor(next)?.aspect)
     assertNull(restore.pendingFor(next))
@@ -648,10 +668,10 @@ class NativeDynamicCropTest {
       restore.aspectEdited(session, "Crop" to -1f)
       assertTrue(restore.canCapture(session))
       restore.zoomEdited(session, parked)
-      restore.carryPendingRead(source, 14L, "episode", 0f)
+      restore.carryForRestart(source, 14L, "episode", 0f)
       val retry = checkNotNull(restore.pendingFor(next))
       val applied = mutableListOf<Float>()
-      restore.replayZoom(next) { applied += it }
+      restore.replay(next, {}) { applied += it }
       restore.finish(retry, next, true, { error("stale saved zoom") }, { error("stale aspect") })
       assertEquals(listOf(0.8f), applied)
       assertTrue(restore.canCapture(next))
@@ -673,13 +693,13 @@ class NativeDynamicCropTest {
       restore.zoomEdited(session, 0.8f)
       val source = checkNotNull(restore.stateFor(session))
       if (late != null) restore.zoomEdited(session, late)
-      restore.carryPendingRead(source, 14L, "episode", live)
+      restore.carryForRestart(source, 14L, "episode", live)
       val applied = mutableListOf<Float>()
-      restore.replayZoom(next) { applied += it }
+      restore.replay(next, {}) { applied += it }
       assertEquals(listOf(expected), applied)
       // Replaying the previous zoom must not hide a later change made by mpv.
-      restore.carryPendingRead(checkNotNull(restore.stateFor(next)), 16L, "episode", 0.35f)
-      restore.replayZoom(last) { applied += it }
+      restore.carryForRestart(checkNotNull(restore.stateFor(next)), 16L, "episode", 0.35f)
+      restore.replay(last, {}) { applied += it }
       assertEquals(listOf(expected, 0.35f), applied)
     }
   }

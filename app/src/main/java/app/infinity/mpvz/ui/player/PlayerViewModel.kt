@@ -2256,8 +2256,9 @@ class PlayerViewModel(
     val session = PlaybackSession.state.value
     val id = session.currentItem?.stableId ?: return
     if (session.activeGeneration == session.generation && session.generation > 0L) {
-      PlaybackStateSaveCoordinator.manualCropZoom =
-        ManualCropZoom(session.generation, id, value, visibleZoom, savedManualAspect)
+      PlaybackStateSaveCoordinator.rememberManualCropZoom(
+        ManualCropZoom(session.generation, id, value, visibleZoom, savedManualAspect),
+      )
     }
   }
 

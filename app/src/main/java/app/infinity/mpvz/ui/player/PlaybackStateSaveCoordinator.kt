@@ -42,6 +42,7 @@ internal class MpvFramingRestore {
     // Keep an edit across a core replacement. Until replay, the new renderer's
     // zoom is not authoritative, even if the previous renderer knew the value.
     val zoomForRestart: Float? = null,
+    val aspectForRestart: Pair<String, Float>? = null,
     val zoomRevision: Long = 0L,
   ) {
     val complete get() = zoomKnown && aspect != null
@@ -82,15 +83,33 @@ internal class MpvFramingRestore {
   fun deferredFor(session: PlaybackSessionState): Request? =
     stateFor(session)?.request?.takeIf { it.interpolationDeferred }
 
-  // With crop off the renderer has usable geometry even if Room never responds.
-  fun mustWaitForFraming(session: PlaybackSessionState, cropActive: Boolean): Boolean =
-    cropActive && pendingFor(session) != null
+  // Service-only playback may have no database request. Give the live load an
+  // identity too, without starting a lookup or treating temporary Fit as manual.
+  fun restartSource(session: PlaybackSessionState, zoom: Float?, aspect: Pair<String, Float>): State? {
+    if (!session.readyForCrop) return null
+    // A failed freeze must not leave a previously untracked renderer with
+    // permanently unread settings. Only seed fields when no lookup was started.
+    edit(session) {
+      if (it.started) it else it.copy(
+        zoomKnown = it.zoomKnown || zoom != null,
+        zoomForRestart = it.zoomForRestart ?: zoom,
+        aspect = it.aspect ?: aspect,
+      )
+    }
+    return stateFor(session)
+  }
 
-  // Only the explicit same-item restart may transfer an unfinished lookup.
-  // A normal reopen of the same URI must start with its own settings.
-  fun carryPendingRead(source: State, generation: Long, mediaId: String, liveZoom: Float?) {
+  // Reserve every replacement before READY. Even a completed database read
+  // belongs to the old renderer until the new owner has applied both fields.
+  fun carryForRestart(
+    source: State,
+    generation: Long,
+    mediaId: String,
+    manualZoom: Float?,
+    manualAspect: Pair<String, Float>? = source.aspect,
+  ) {
     val request = source.request
-    if (!source.pending || generation <= request.generation || mediaId != request.mediaId) return
+    if (generation <= request.generation || mediaId != request.mediaId) return
     while (true) {
       val state = current ?: return
       val earlyEdit = state.request.generation == generation && state.request.mediaId == mediaId && !state.started
@@ -101,25 +120,37 @@ internal class MpvFramingRestore {
       val zoom = when {
         earlyEdit && state.zoomKnown -> state.zoomForRestart
         previous.zoomRevision != source.zoomRevision -> previous.zoomForRestart
-        source.zoomKnown -> liveZoom?.takeIf { it.isFinite() } ?: source.zoomForRestart
+        source.zoomKnown || !source.pending -> manualZoom?.takeIf { it.isFinite() } ?: source.zoomForRestart
         else -> previous.zoomForRestart
+      }
+      val aspect = when {
+        previous.aspect != source.aspect -> previous.aspect
+        source.pending -> previous.aspect ?: previous.aspectForRestart
+        else -> manualAspect
       }
       val next = State(
         request.successor(generation), started = true,
         zoomKnown = earlyEdit && state.zoomKnown,
-        aspect = state.aspect ?: previous.aspect,
+        aspect = state.aspect.takeIf { earlyEdit },
+        aspectForRestart = aspect,
         zoomForRestart = zoom,
       )
       if (stateRef.compareAndSet(state, next)) return
     }
   }
 
-  fun replayZoom(session: PlaybackSessionState, apply: (Float) -> Unit) {
+  fun replay(session: PlaybackSessionState, applyAspect: (Pair<String, Float>) -> Unit, applyZoom: (Float) -> Unit) {
     val state = stateFor(session) ?: return
-    if (state.zoomKnown) return
-    val zoom = state.zoomForRestart ?: return
-    apply(zoom)
-    stateRef.compareAndSet(state, state.copy(zoomKnown = true, zoomRevision = state.zoomRevision + 1))
+    val zoom = state.zoomForRestart.takeUnless { state.zoomKnown }
+    val aspect = state.aspectForRestart.takeIf { state.aspect == null }
+    if (zoom == null && aspect == null) return
+    if (aspect != null) applyAspect(aspect)
+    if (zoom != null) applyZoom(zoom)
+    stateRef.compareAndSet(state, state.copy(
+      zoomKnown = state.zoomKnown || zoom != null,
+      zoomRevision = if (zoom == null) state.zoomRevision else state.zoomRevision + 1,
+      aspect = state.aspect ?: aspect, aspectForRestart = null,
+    ))
   }
 
   fun restoreAfterCropDisabled(
@@ -170,7 +201,7 @@ internal class MpvFramingRestore {
   }
 
   fun aspectEdited(session: PlaybackSessionState, aspect: Pair<String, Float>) {
-    edit(session) { it.copy(aspect = aspect) }
+    edit(session) { it.copy(aspect = aspect, aspectForRestart = null) }
   }
 
   fun finish(
@@ -201,6 +232,15 @@ internal object PlaybackStateSaveCoordinator {
     get() = cropZoom.get()
     set(value) = cropZoom.set(value)
 
+  // A gesture that read the old session must not undo a completed carry.
+  fun rememberManualCropZoom(value: ManualCropZoom) {
+    while (true) {
+      val saved = cropZoom.get()
+      if (saved != null && saved.generation > value.generation) return
+      if (cropZoom.compareAndSet(saved, value)) return
+    }
+  }
+
   fun activeCropZoom(session: PlaybackSessionState, generation: Long, mediaId: String): ManualCropZoom? {
     if (!session.hasActiveItem(generation, mediaId)) return null
     return matchingCropZoom(generation, mediaId, manualCropZoom)
@@ -210,8 +250,10 @@ internal object PlaybackStateSaveCoordinator {
   // Never overwrite a newer handoff from the UI.
   fun carryManualCropZoom(previous: Long, generation: Long, mediaId: String) {
     if (generation <= previous) return
-    val saved = matchingCropZoom(previous, mediaId, manualCropZoom) ?: return
-    cropZoom.compareAndSet(saved, saved.copy(generation = generation))
+    while (true) {
+      val saved = matchingCropZoom(previous, mediaId, manualCropZoom) ?: return
+      if (cropZoom.compareAndSet(saved, saved.copy(generation = generation))) return
+    }
   }
 
   private val sequence = AtomicLong(0L)

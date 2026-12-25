@@ -739,8 +739,7 @@ class PlayerActivity :
   override fun onMpvFramingChanged() {
     val session = PlaybackSession.state.value
     if (!ownsPlaybackSession() || isFinishing || isDestroyed || !session.readyForCrop ||
-      framingRestore.deferredFor(session) == null ||
-      framingRestore.mustWaitForFraming(session, viewModel.dynamicCropApplies())
+      framingRestore.deferredFor(session) == null
     ) return
     requestMpvInterpolationRestart()
   }
@@ -895,14 +894,6 @@ class PlayerActivity :
           Log.i(TAG, "MPV interpolation options already configured; synthesis not inferred from options")
           return@launch
         }
-        // Completion re-enters this path and reads the latest preference pair.
-        val pending = framingRestore.stateFor(session)?.takeIf { it.pending }
-        if (framingRestore.mustWaitForFraming(session, viewModel.dynamicCropApplies())) {
-          pending?.request?.interpolationDeferred = true
-          retryFailedFramingRead()
-          Toast.makeText(this@PlayerActivity, R.string.ui_loading_video_info, Toast.LENGTH_SHORT).show()
-          return@launch
-        }
         val position = PlaybackSession.getPropertyDouble("time-pos")
         if (!isReady || session.phase !in setOf(PlaybackPhase.READY, PlaybackPhase.BACKGROUND) ||
           activeSaveMediaIdentifier != mediaIdentifier || position == null || !position.isFinite() ||
@@ -970,7 +961,9 @@ class PlayerActivity :
         if (InterpolationRuntimeApplyPolicy.decision(false, playbackActive = true,
             restartAuthorized = true, isMpv = true) !=
           InterpolationRuntimeApplyPolicy.Decision.RESTART_PRESERVING_STATE) return@launch
-        framingRequest?.interpolationDeferred = true
+        val manualZoom = if (capturedWithCrop) savedTransform.manualZoom else mpvZoom
+        val source = framingRestore.restartSource(session, manualZoom, savedFraming) ?: return@launch
+        source.request.interpolationDeferred = true
         var success = false
         try {
           success = MpvInterpolationRestartTransaction.run(snapshot,
@@ -1025,9 +1018,11 @@ class PlayerActivity :
                   positionRestoreOverride = PlaybackPositionRestoreOverride(state.positionSeconds, paused = true),
                   onGenerationReserved = { token ->
                     PlaybackStateSaveCoordinator.carryManualCropZoom(state.sessionGeneration, token, item.stableId)
-                    if (pending != null) {
-                      framingRestore.carryPendingRead(pending, token, item.stableId, mpvZoom)
-                    }
+                    framingRestore.carryForRestart(
+                      source, token, item.stableId,
+                      manualZoom ?: source.zoomForRestart,
+                      savedFraming,
+                    )
                     loadGeneration = token
                     mpvInterpolationReloadGeneration = token
                     mpvAspectLoadRequestGeneration[token] = request
@@ -1121,8 +1116,11 @@ class PlayerActivity :
                   val customAspectToRestore =
                     if (useCapturedAspect) customAspect else viewModel.currentAspectRatio.value.toFloat()
                   if (viewModel.dynamicCropApplies()) {
-                    val framing = if (useCapturedAspect) savedFraming else viewModel.aspectForPersistence()
-                    viewModel.restoreVideoAspect(framing.first, framing.second, showUpdate = false)
+                    // A pending lookup may still own the manual aspect. Never park temporary Fit.
+                    if (!source.pending) {
+                      val framing = if (useCapturedAspect) savedFraming else viewModel.aspectForPersistence()
+                      viewModel.restoreVideoAspect(framing.first, framing.second, showUpdate = false)
+                    }
                   } else if (capturedWithCrop && useCapturedAspect) {
                     // Crop was disabled while the core reloaded. The captured
                     // renderer aspect was temporary Fit, not the manual choice.
@@ -1136,12 +1134,12 @@ class PlayerActivity :
                   }
                   // Pan normalization uses the restored aspect and the visible (not parked) zoom.
                   viewModel.restoreMpvFraming(savedTransform)
-                  if (pending != null && framingRestore.pendingFor(PlaybackSession.state.value) != null) {
+                  if (source.pending && framingRestore.pendingFor(PlaybackSession.state.value) != null) {
                     // The live snapshot is safe to display, not to persist over unread settings.
                     resumeFramingRestore(generation, state.mediaId)
                   } else {
                     framingRestore.restoredAfterRestart(
-                      PlaybackSession.state.value, generation, state.mediaId, viewModel.aspectForPersistence(), framingRequest,
+                      PlaybackSession.state.value, generation, state.mediaId, viewModel.aspectForPersistence(), source.request,
                     )
                   }
                   viewModel.restoreABLoopState(loopState)
@@ -1198,7 +1196,7 @@ class PlayerActivity :
               // Only explicit successors share this marker. A normal reopen is independent.
               if (decoderPreferences.mpvFlowFrameInterpolation.get() == appliedEnabled &&
                 decoderPreferences.mpvFlowTargetFps.get() == appliedFps
-              ) framingRequest?.interpolationDeferred = false
+              ) source.request.interpolationDeferred = false
             })
         } catch (cancelled: CancellationException) {
           throw cancelled
@@ -5031,17 +5029,26 @@ class PlayerActivity :
     }
   }
 
+  private fun replayMpvFraming(session: PlaybackSessionState) {
+    framingRestore.replay(session, { (name, ratio) ->
+      viewModel.restoreVideoAspect(name, ratio, showUpdate = false)
+    }) { zoom ->
+      // A parked manual zoom and a visible pinch can coexist while crop is on.
+      if (!viewModel.dynamicCropApplies() || viewModel.manualCropZoom != zoom) viewModel.restoreVideoZoom(zoom)
+    }
+  }
+
   // Only repeat the database read for an unfinished restore. A zoom gesture
   // must not suppress a pending aspect, or an aspect choice suppress zoom.
   private fun resumeFramingRestore(generation: Long, mediaId: String) {
     if (activeEngineMode != PlaybackEngineMode.MPV || !ownsPlaybackSession()) return
     val current = PlaybackSession.state.value
     if (!current.hasActiveItem(generation, mediaId)) return
-    framingRestore.replayZoom(current, viewModel::restoreVideoZoom)
-    val framing = framingRestore.stateFor(current) ?: return
-    framing.aspect?.let { (name, ratio) ->
+    framingRestore.stateFor(current)?.aspect?.let { (name, ratio) ->
       viewModel.restoreVideoAspect(name, ratio, showUpdate = false)
     }
+    replayMpvFraming(current)
+    val framing = framingRestore.stateFor(current) ?: return
     if (!framing.pending) return
     val pending = framing.request
     failedFramingRead = null
@@ -5059,11 +5066,6 @@ class PlayerActivity :
           framingRestore.pendingFor(PlaybackSession.state.value) === pending
         ) {
           failedFramingRead = pending
-          if (pending.interpolationDeferred && viewModel.dynamicCropApplies()) {
-            Toast.makeText(this@PlayerActivity, R.string.toast_interpolation_restart_failed, Toast.LENGTH_LONG).show()
-          } else {
-            onMpvFramingChanged()
-          }
         }
         return@launch
       }
@@ -9111,7 +9113,7 @@ class PlayerActivity :
     val loadGeneration = request.generation
     val session = PlaybackSession.state.value
     if (ownsPlaybackSession() && framingRestore.pendingFor(session) === request) {
-      framingRestore.replayZoom(session, viewModel::restoreVideoZoom)
+      replayMpvFraming(session)
     }
     framingRestore.finish(request, PlaybackSession.state.value, ownsPlaybackSession(),
       restoreZoom = {

@@ -68,6 +68,27 @@ class PlaybackStateSaveCoordinatorTest {
   }
 
   @Test
+  fun aDelayedGestureCannotUndoTheRestartHandoff() {
+    val coordinator = PlaybackStateSaveCoordinator
+    val original = coordinator.manualCropZoom
+    try {
+      val saved = ManualCropZoom(7L, "episode", 0.75f, 0f, "Fit" to 1.85f)
+      val edited = saved.copy(zoom = 0.8f)
+      coordinator.manualCropZoom = saved
+      coordinator.rememberManualCropZoom(edited)
+      coordinator.carryManualCropZoom(7L, 9L, "episode")
+      coordinator.rememberManualCropZoom(saved)
+      assertEquals(edited.copy(generation = 9L), coordinator.manualCropZoom)
+      val current = saved.copy(generation = 9L, zoom = 0f)
+      coordinator.rememberManualCropZoom(current)
+      coordinator.carryManualCropZoom(7L, 10L, "episode")
+      assertEquals(current, coordinator.manualCropZoom)
+    } finally {
+      coordinator.manualCropZoom = original
+    }
+  }
+
+  @Test
   fun concurrentWriterWaitsForSuspendedDatabaseWrite() = runBlocking {
     val media = "concurrent-${PlaybackStateSaveCoordinator.nextSequence()}"
     val first = PlaybackStateSaveCoordinator.nextSequence()

@@ -125,7 +125,7 @@ class MpvInterpolationRestartTransactionTest {
       val host = Host().apply {
         restoreAcknowledged = confirmed
         onLoad = {
-          restore.carryPendingRead(source, 42L, video.mediaId, 0f)
+          restore.carryForRestart(source, 42L, video.mediaId, 0f)
           assertNotNull(restore.deferredFor(next))
         }
         onRestore = {
@@ -143,6 +143,32 @@ class MpvInterpolationRestartTransactionTest {
       request.interpolationDeferred = false
       assertSame(fresh, restore.deferredFor(reopened))
     }
+  }
+
+  @Test fun interpolationCanRestartWhileCropStillHasNoSavedFraming() = runBlocking {
+    val video = snapshot().copy(doubleProperties = mapOf("video-zoom" to 0.0))
+    val session = PlaybackSessionState(
+      generation = video.sessionGeneration, activeGeneration = video.sessionGeneration,
+      phase = PlaybackPhase.READY, currentItem = PlaybackItem(video.mediaId, "file:///episode.mkv"),
+    )
+    val next = session.copy(generation = 42L, activeGeneration = 42L)
+    val restore = MpvFramingRestore()
+    restore.begin(session, video.sessionGeneration, video.mediaId, "legacy")
+    val source = checkNotNull(restore.restartSource(session, null, "Fit" to -1f))
+    assertTrue(source.pending)
+    val host = Host().apply {
+      onLoad = { restore.carryForRestart(source, 42L, video.mediaId, null, "Fit" to -1f) }
+      onRestore = { restore.replay(next, { fail("temporary Fit") }) { fail("temporary zoom") } }
+    }
+    assertTrue(MpvInterpolationRestartTransaction.run(video, host))
+    assertEquals(host.requestedConfiguration, host.actualConfiguration)
+    val retry = checkNotNull(restore.pendingFor(next))
+    assertEquals("legacy", retry.legacyId)
+    assertFalse(restore.canCapture(next))
+    restore.finish(retry, next, true, { 0.7f }, { "Crop" to -1f })
+    assertTrue(restore.canCapture(next))
+    assertEquals(0.7f, restore.stateFor(next)?.zoomForRestart)
+    assertEquals("Crop" to -1f, restore.stateFor(next)?.aspect)
   }
 
   @Test fun mediaChangedWhileFreezingCannotReconfigureWrongItem() = runBlocking {
