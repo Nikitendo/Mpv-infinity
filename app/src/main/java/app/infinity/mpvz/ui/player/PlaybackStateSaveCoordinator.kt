@@ -30,6 +30,9 @@ internal class MpvFramingRestore {
   ) {
     var interpolationDeferred by interpolation::deferred
 
+    fun sharesInterpolation(other: Request?) =
+      other != null && mediaId == other.mediaId && interpolation === other.interpolation
+
     fun successor(generation: Long) = Request(generation, mediaId, legacyId, interpolation)
   }
 
@@ -98,10 +101,14 @@ internal class MpvFramingRestore {
     currentSession: () -> PlaybackSessionState?,
     retry: () -> Unit,
   ) {
-    if (stateFor(currentSession() ?: return)?.request !== request) return
+    val initial = currentSession() ?: return
+    if (!request.sharesInterpolation((stateFor(initial) ?: reservedFor(initial))?.request)) return
     request.interpolationDeferred = true
     outgoing?.join()
-    if (deferredFor(currentSession() ?: return) === request) retry()
+    val session = currentSession() ?: return
+    // A replacement may not have reached START_FILE yet. Its READY callback
+    // consumes the shared flag later. An independent open never shares it.
+    if (session.readyForCrop && request.sharesInterpolation(deferredFor(session))) retry()
   }
 
   // Service-only playback may have no database request. Give the live load an

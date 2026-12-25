@@ -204,6 +204,62 @@ class MpvInterpolationRestartTransactionTest {
     assertEquals(0, reenter { request.interpolationDeferred = false; session })
   }
 
+  @Test fun reentryCannotInterruptFreezeOrReplaceTheRequestedPauseWithTheLoadingPause() = runBlocking {
+    for (paused in listOf(false, true)) for (duringLoad in listOf(false, true)) {
+      val host = Host()
+      val video = snapshot(paused)
+      var reopened = false
+      lateinit var restart: Job
+      lateinit var waiter: Job
+      val reopen: () -> Unit = {
+        waiter = launch(start = CoroutineStart.UNDISPATCHED) {
+          if (MpvInterpolationRestartTransaction.awaitReentry({ restart }) { true }) {
+            reopened = true
+            host.current = false
+          }
+        }
+        assertFalse(reopened)
+      }
+      if (duringLoad) host.onLoad = reopen else host.onFreeze = reopen
+      restart = launch(start = CoroutineStart.LAZY) {
+        assertTrue(MpvInterpolationRestartTransaction.run(video, host))
+      }
+      restart.join()
+      waiter.join()
+      assertTrue(reopened)
+      assertEquals(paused, host.restoredState?.paused)
+    }
+  }
+
+  @Test fun reentryFollowsOnlyExplicitSuccessorsAndWaitsForReady() = runBlocking {
+    val video = snapshot()
+    val session = PlaybackSessionState(
+      generation = video.sessionGeneration, activeGeneration = video.sessionGeneration,
+      phase = PlaybackPhase.READY, currentItem = PlaybackItem(video.mediaId, "file:///episode.mkv"),
+    )
+    for (ready in listOf(false, true)) {
+      val restore = MpvFramingRestore()
+      val source = checkNotNull(restore.restartSource(session, 0.4f, "Fit" to -1f))
+      val outgoing = Job()
+      var current = session
+      var retries = 0
+      val waiter = launch(start = CoroutineStart.UNDISPATCHED) {
+        restore.retryInterpolationOnReentry(source.request, outgoing, { current }) { retries++ }
+      }
+      restore.carryForRestart(source, 42L, video.mediaId, 0.4f)
+      val next = session.copy(generation = 42L, activeGeneration = 42L)
+      current = if (ready) next else next.copy(activeGeneration = 0L, phase = PlaybackPhase.LOADING)
+      outgoing.complete()
+      waiter.join()
+      assertEquals(if (ready) 1 else 0, retries)
+      assertTrue(source.request.sharesInterpolation(restore.deferredFor(next)))
+      val reopened = next.copy(generation = 43L, activeGeneration = 43L)
+      val fresh = checkNotNull(restore.begin(reopened, 43L, video.mediaId, null))
+      fresh.interpolationDeferred = true
+      restore.retryInterpolationOnReentry(source.request, null, { reopened }) { fail("unrelated load") }
+    }
+  }
+
   @Test fun interpolationCanRestartWhileCropStillHasNoSavedFraming() = runBlocking {
     val video = snapshot().copy(doubleProperties = mapOf("video-zoom" to 0.0))
     val session = PlaybackSessionState(

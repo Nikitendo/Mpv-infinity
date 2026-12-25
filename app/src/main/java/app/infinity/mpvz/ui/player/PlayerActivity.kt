@@ -884,7 +884,7 @@ class PlayerActivity :
         val item = session.currentItem ?: return@launch
         // Validate after debounce. Ownership can still change while the native worker freezes playback.
         if (expectedLoad != null && shortcut == interpolationControlRequestGeneration &&
-          framingRestore.deferredFor(session) !== expectedLoad
+          !expectedLoad.sharesInterpolation(framingRestore.deferredFor(session))
         ) return@launch
         val framingRequest = framingRestore.stateFor(session)?.request
         expectedLoad = null
@@ -9535,17 +9535,36 @@ class PlayerActivity :
       return
     }
 
-    if (!acceptPreparedPlaybackLaunch(intent)) return
+    // Compare with the Activity's item before installing the incoming queue.
+    val previousUri = playlist.getOrNull(playlistIndex)?.toString() ?: extractUriFromIntent(this.intent)?.toString()
+    val incomingUri = extractUriFromIntent(intent)?.toString()
+    val incomingName = getFileName(intent).ifBlank { intent.data?.lastPathSegment ?: "Unknown Video" }
+    val incomingId = getMediaIdentifier(intent, incomingName)
+    val sameUri = incomingUri != null && incomingUri == previousUri
+    val sameItem = if (isTorrentSource(incomingUri ?: intent.getStringExtra("local_media_path").orEmpty(), intent.type)) {
+      sameUri && intent.getIntExtra("torrent_file_index", -1) == this.intent.getIntExtra("torrent_file_index", -1)
+    } else {
+      sameUri || (mediaIdentifier.isNotBlank() && mediaIdentifier == incomingId)
+    }
 
+    if (sameItem && activeEngineMode == PlaybackEngineMode.MPV && mpvInterpolationRestartJob?.isActive == true) {
+      val generation = mediaRequestGeneration
+      val intentGeneration = m3uPreflightGeneration
+      lifecycleScope.launch {
+        val current = MpvInterpolationRestartTransaction.awaitReentry({ mpvInterpolationRestartJob }) {
+          intentGeneration == m3uPreflightGeneration && isCurrentMediaRequest(generation) && !isFinishing && !isDestroyed
+        }
+        if (current) openMediaIntent(intent, incomingName, incomingId, sameItem)
+      }
+    } else {
+      openMediaIntent(intent, incomingName, incomingId, sameItem)
+    }
+  }
+
+  private fun openMediaIntent(intent: Intent, incomingName: String, incomingId: String, sameItem: Boolean) {
+    if (!acceptPreparedPlaybackLaunch(intent)) return
     if (redirectUnselectedTorrentToPicker(intent, finishCurrent = false)) return
 
-    // A browser may replace the process queue before this singleTask Activity receives its Intent.
-    // Snapshot what this Activity actually has loaded before installing any incoming metadata.
-    val previouslyLoadedIdentifier = mediaIdentifier
-    val previouslyLoadedUri =
-      playlist.getOrNull(playlistIndex)?.toString()
-        ?: extractUriFromIntent(this.intent)?.toString()
-    val previouslyLoadedTorrentFileIndex = this.intent.getIntExtra("torrent_file_index", -1)
     val previousItemWasReady = isReady
     val previousInterpolation = framingRestore.deferredFor(PlaybackSession.state.value)
 
@@ -9652,36 +9671,17 @@ class PlayerActivity :
       generatePlaylistFromFolder(intent)
     }
 
-    // Extract the new fileName before loading the file
-    fileName = getFileName(intent)
-    if (fileName.isBlank()) {
-      fileName = intent.data?.lastPathSegment ?: "Unknown Video"
-    }
+    // Extract the new fileName and IDs from the launch data captured before replacing the queue.
+    fileName = incomingName
     legacyMediaIdentifier = getLegacyMediaIdentifier(intent, fileName)
-    mediaIdentifier = getMediaIdentifier(intent, fileName)
+    mediaIdentifier = incomingId
 
     // Set HTTP headers (including referer) BEFORE loading the new file
     setHttpHeadersFromExtras(intent.extras)
 
     // Load the new file — but skip reload if the same item is already playing
     getPlayableUri(intent)?.let { uri ->
-      // If the requested song is the same URI that's already loaded (e.g. user tapped the
-      // currently-playing song from the Songs tab), don't restart from position 0.
-      val incomingOriginalUri = extractUriFromIntent(intent)?.toString()
-      val incomingTorrentFileIndex = intent.getIntExtra("torrent_file_index", -1)
-      val incomingIsTorrent = isTorrentSource(incomingOriginalUri ?: uri, intent.type)
-      val alreadyPlayingThisItem =
-        previousItemWasReady &&
-          if (incomingIsTorrent) {
-            incomingOriginalUri != null &&
-              incomingOriginalUri == previouslyLoadedUri &&
-              incomingTorrentFileIndex == previouslyLoadedTorrentFileIndex
-          } else {
-            previouslyLoadedIdentifier.isNotBlank() && previouslyLoadedIdentifier == mediaIdentifier ||
-              (incomingOriginalUri != null && incomingOriginalUri == previouslyLoadedUri)
-          }
-
-      if (alreadyPlayingThisItem) {
+      if (previousItemWasReady && sameItem) {
         Log.d(TAG, "onNewIntent: same item already playing, skipping reload")
         if (previousInterpolation != null && activeEngineMode == PlaybackEngineMode.MPV) {
           val generation = mediaRequestGeneration

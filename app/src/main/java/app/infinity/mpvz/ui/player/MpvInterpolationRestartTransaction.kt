@@ -4,6 +4,8 @@
  */
 package app.infinity.mpvz.ui.player
 
+import kotlinx.coroutines.Job
+
 /** Exact live state, not the rounded database resume position or another queue item. */
 internal data class MpvInterpolationRestartState(
   val mediaId: String,
@@ -28,6 +30,16 @@ internal object MpvInterpolationRestartTransaction {
     suspend fun freeze(state: MpvInterpolationRestartState): Boolean
     suspend fun reconfigureAndLoad(state: MpvInterpolationRestartState): Long?
     suspend fun awaitAndRestore(state: MpvInterpolationRestartState, generation: Long): Boolean
+  }
+
+  // A same-item intent must not invalidate the job holding playback paused.
+  // Wait through cleanup and any coalesced restart before replacing the request.
+  suspend fun awaitReentry(restart: () -> Job?, stillCurrent: () -> Boolean): Boolean {
+    while (stillCurrent()) {
+      val job = restart()?.takeUnless { it.isCompleted } ?: return true
+      job.join()
+    }
+    return false
   }
 
   suspend fun run(state: MpvInterpolationRestartState, host: Host, onApplied: () -> Unit = {}): Boolean {
