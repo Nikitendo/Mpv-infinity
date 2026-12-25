@@ -231,6 +231,27 @@ class MpvInterpolationRestartTransactionTest {
     }
   }
 
+  @Test fun reentryChecksTheLiveItemAfterServiceNavigation() = runBlocking {
+    val requested = PlaybackItem("episode", "file:///episode.mkv")
+    val ready = PlaybackSessionState(
+      generation = 7L, activeGeneration = 7L, phase = PlaybackPhase.READY, currentItem = requested,
+    )
+    val restart = Job()
+    var session = ready
+    var reuse: Boolean? = null
+    val waiter = launch(start = CoroutineStart.UNDISPATCHED) {
+      if (MpvInterpolationRestartTransaction.awaitReentry({ restart }) { true }) {
+        reuse = MpvInterpolationRestartTransaction.canReuseAfterReentry(session, requested.stableId)
+      }
+    }
+    session = ready.copy(generation = 8L, activeGeneration = 8L, currentItem = PlaybackItem("other", "file:///other"))
+    restart.complete()
+    waiter.join()
+    assertEquals(false, reuse)
+    assertTrue(MpvInterpolationRestartTransaction.canReuseAfterReentry(ready, requested.stableId))
+    assertFalse(MpvInterpolationRestartTransaction.canReuseAfterReentry(ready.copy(activeGeneration = 0L), requested.stableId))
+  }
+
   @Test fun reentryFollowsOnlyExplicitSuccessorsAndWaitsForReady() = runBlocking {
     val video = snapshot()
     val session = PlaybackSessionState(

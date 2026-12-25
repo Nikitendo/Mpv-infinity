@@ -42,6 +42,9 @@ internal object MpvInterpolationRestartTransaction {
     return false
   }
 
+  fun canReuseAfterReentry(session: PlaybackSessionState, requestedId: String): Boolean =
+    session.readyForCrop && session.currentItem?.stableId == requestedId
+
   suspend fun run(state: MpvInterpolationRestartState, host: Host, onApplied: () -> Unit = {}): Boolean {
     if (!state.positionSeconds.isFinite() || state.positionSeconds < 0.0 ||
       state.mediaId.isBlank() || state.sessionGeneration <= 0L || !host.isCurrent(state)) return false

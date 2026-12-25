@@ -733,6 +733,7 @@ class PlayerActivity :
 
   private var interpolationControlRequestGeneration = 0L
   private var mpvInterpolationRestartJob: Job? = null
+  private var pendingMpvReentry: Job? = null
 
   // Keep the latest preference for this load without holding a restart job
   // open. An engine handoff must never have to join a database read.
@@ -5159,14 +5160,17 @@ class PlayerActivity :
   }
 
   /** Restores a process-local queue prepared by an internal browser without Binder-sized arrays. */
-  private fun restorePreparedPlaybackQueue(sourceIntent: Intent): Boolean {
+  private fun restorePreparedPlaybackQueue(
+    sourceIntent: Intent,
+    prepared: PreparedPlaybackLaunch? = acceptedPreparedPlaybackLaunch,
+  ): Boolean {
     if (!sourceIntent.getBooleanExtra(EXTRA_PREPARED_PLAYBACK_QUEUE, false) ||
       !sourceIntent.getBooleanExtra("internal_launch", false)
     ) {
       return false
     }
 
-    val launch = acceptedPreparedPlaybackLaunch ?: return false
+    val launch = prepared ?: return false
     acceptedPreparedPlaybackLaunch = null
     val requestedIndex = sourceIntent.getIntExtra("playlist_index", launch.currentIndex)
     val stagedCurrentItem = launch.items.getOrNull(requestedIndex) ?: return false
@@ -9535,6 +9539,15 @@ class PlayerActivity :
       return
     }
 
+    // Notification attaches return above. Only an accepted media launch can
+    // supersede a waiting launch, and its queue belongs to that launch alone.
+    if (!acceptPreparedPlaybackLaunch(intent)) return
+    val prepared = acceptedPreparedPlaybackLaunch
+    acceptedPreparedPlaybackLaunch = null
+    if (redirectUnselectedTorrentToPicker(intent, finishCurrent = false)) return
+    pendingMpvReentry?.cancel()
+    pendingMpvReentry = null
+
     // Compare with the Activity's item before installing the incoming queue.
     val previousUri = playlist.getOrNull(playlistIndex)?.toString() ?: extractUriFromIntent(this.intent)?.toString()
     val incomingUri = extractUriFromIntent(intent)?.toString()
@@ -9549,22 +9562,28 @@ class PlayerActivity :
 
     if (sameItem && activeEngineMode == PlaybackEngineMode.MPV && mpvInterpolationRestartJob?.isActive == true) {
       val generation = mediaRequestGeneration
-      val intentGeneration = m3uPreflightGeneration
-      lifecycleScope.launch {
+      pendingMpvReentry = lifecycleScope.launch {
         val current = MpvInterpolationRestartTransaction.awaitReentry({ mpvInterpolationRestartJob }) {
-          intentGeneration == m3uPreflightGeneration && isCurrentMediaRequest(generation) && !isFinishing && !isDestroyed
+          isCurrentMediaRequest(generation) && !isFinishing && !isDestroyed
         }
-        if (current) openMediaIntent(intent, incomingName, incomingId, sameItem)
+        if (!current) return@launch
+        // The service can navigate without creating an Activity media request.
+        val reuse = activeEngineMode == PlaybackEngineMode.MPV &&
+          MpvInterpolationRestartTransaction.canReuseAfterReentry(PlaybackSession.state.value, incomingId)
+        openMediaIntent(intent, incomingName, incomingId, reuse, prepared)
       }
     } else {
-      openMediaIntent(intent, incomingName, incomingId, sameItem)
+      openMediaIntent(intent, incomingName, incomingId, sameItem, prepared)
     }
   }
 
-  private fun openMediaIntent(intent: Intent, incomingName: String, incomingId: String, sameItem: Boolean) {
-    if (!acceptPreparedPlaybackLaunch(intent)) return
-    if (redirectUnselectedTorrentToPicker(intent, finishCurrent = false)) return
-
+  private fun openMediaIntent(
+    intent: Intent,
+    incomingName: String,
+    incomingId: String,
+    sameItem: Boolean,
+    prepared: PreparedPlaybackLaunch?,
+  ) {
     val previousItemWasReady = isReady
     val previousInterpolation = framingRestore.deferredFor(PlaybackSession.state.value)
 
@@ -9611,7 +9630,7 @@ class PlayerActivity :
       }
 
     val preparedPlaybackQueue =
-      playlistFromIntent.isEmpty() && restorePreparedPlaybackQueue(intent)
+      playlistFromIntent.isEmpty() && restorePreparedPlaybackQueue(intent, prepared)
 
     if (preparedPlaybackQueue) {
       viewModel.refreshPlaylistItems()
