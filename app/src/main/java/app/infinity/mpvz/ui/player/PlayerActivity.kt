@@ -733,7 +733,7 @@ class PlayerActivity :
 
   private var interpolationControlRequestGeneration = 0L
   private var mpvInterpolationRestartJob: Job? = null
-  private var pendingMpvReentry: Job? = null
+  private var activeMpvRestart: MpvRestartReentry? = null
 
   // Keep the latest preference for this load without holding a restart job
   // open. An engine handoff must never have to join a database read.
@@ -869,6 +869,8 @@ class PlayerActivity :
   /** Only the interpolation shortcuts have permission to recreate MPV. Never used by Native. */
   private fun requestMpvInterpolationRestart() {
     if (activeEngineMode != PlaybackEngineMode.MPV || mpvInterpolationRestartJob?.isActive == true) return
+    activeMpvRestart = null
+    val transport = PlaybackSession.transportRevision
     val releasedLoad = framingRestore.deferredFor(PlaybackSession.state.value)
     val shortcut = interpolationControlRequestGeneration
     mpvInterpolationRestartJob = lifecycleScope.launch {
@@ -883,6 +885,7 @@ class PlayerActivity :
           activeEngineMode != PlaybackEngineMode.MPV) return@launch
         val session = PlaybackSession.state.value
         val item = session.currentItem ?: return@launch
+        if (transport != PlaybackSession.transportRevision) return@launch
         // Validate after debounce. Ownership can still change while the native worker freezes playback.
         if (expectedLoad != null && shortcut == interpolationControlRequestGeneration &&
           !expectedLoad.sharesInterpolation(framingRestore.deferredFor(session))
@@ -925,6 +928,7 @@ class PlayerActivity :
           externalSubtitles = viewModel.externalSubtitles,
         )
         val request = mediaRequestGeneration
+        val restart = MpvRestartReentry(snapshot.mediaId, request, transport)
         val queueBefore = PlaybackSession.queue.value
         val queueIndexBefore = queueBefore.currentIndex
         val queueItemBefore = queueBefore.currentItem?.stableId
@@ -950,10 +954,10 @@ class PlayerActivity :
             activeSaveMediaIdentifier == snapshot.mediaId && mediaIdentifier == snapshot.mediaId &&
             MpvRestartOwnershipPolicy.accepts(
               ownsOwner = ownsPlaybackSession(),
-              requestMatches = request == mediaRequestGeneration,
+              requestMatches = restart.owns(mediaRequestGeneration, PlaybackSession.transportRevision),
               mediaMatches = true,
-              queueMatches = queue.currentIndex == queueIndexBefore &&
-                queue.currentItem?.stableId == queueItemBefore,
+              queueMatches = (request == mediaRequestGeneration && queue.currentIndex == queueIndexBefore &&
+                queue.currentItem?.stableId == queueItemBefore) || restart.acceptsQueue(queue),
               currentItemMatches = session.currentItem?.stableId == item.stableId,
               currentItemAbsent = session.currentItem == null,
               phase = session.phase,
@@ -969,6 +973,7 @@ class PlayerActivity :
         val manualZoom = if (capturedWithCrop) savedTransform.manualZoom else mpvZoom
         val source = framingRestore.restartSource(session, manualZoom, savedFraming) ?: return@launch
         source.request.interpolationDeferred = true
+        activeMpvRestart = restart
         var success = false
         try {
           success = MpvInterpolationRestartTransaction.run(snapshot,
@@ -1030,7 +1035,7 @@ class PlayerActivity :
                     )
                     loadGeneration = token
                     mpvInterpolationReloadGeneration = token
-                    mpvAspectLoadRequestGeneration[token] = request
+                    mpvAspectLoadRequestGeneration[token] = mediaRequestGeneration
                   },
                   commit = { nativeLoad ->
                     mpvInterpolationNativeWork.execute {
@@ -1232,8 +1237,10 @@ class PlayerActivity :
               setVideoAmbientPresentationActive(presentation, showBackground = presentation)
             }
           }
+          activeMpvRestart = null
         }
-        if (!ownsPlaybackSession() || isFinishing || isDestroyed || request != mediaRequestGeneration ||
+        if (!ownsPlaybackSession() || isFinishing || isDestroyed ||
+          !restart.owns(mediaRequestGeneration, PlaybackSession.transportRevision) ||
           activeEngineMode != PlaybackEngineMode.MPV || mediaIdentifier != snapshot.mediaId) return@launch
         if (!success || !stillCurrent()) {
           Log.w(TAG, "Could not confirm MPV interpolation reload/state/options restoration")
@@ -5162,7 +5169,7 @@ class PlayerActivity :
   /** Restores a process-local queue prepared by an internal browser without Binder-sized arrays. */
   private fun restorePreparedPlaybackQueue(
     sourceIntent: Intent,
-    prepared: PreparedPlaybackLaunch? = acceptedPreparedPlaybackLaunch,
+    preservePlayback: Boolean = false,
   ): Boolean {
     if (!sourceIntent.getBooleanExtra(EXTRA_PREPARED_PLAYBACK_QUEUE, false) ||
       !sourceIntent.getBooleanExtra("internal_launch", false)
@@ -5170,7 +5177,7 @@ class PlayerActivity :
       return false
     }
 
-    val launch = prepared ?: return false
+    val launch = acceptedPreparedPlaybackLaunch ?: return false
     acceptedPreparedPlaybackLaunch = null
     val requestedIndex = sourceIntent.getIntExtra("playlist_index", launch.currentIndex)
     val stagedCurrentItem = launch.items.getOrNull(requestedIndex) ?: return false
@@ -5189,6 +5196,7 @@ class PlayerActivity :
       currentIndex = requestedIndex,
       isExplicitQueue = launch.isExplicitQueue,
       isM3u = launch.isM3u,
+      preservePlayback = preservePlayback,
     )
 
     playlistId = null
@@ -5237,10 +5245,10 @@ class PlayerActivity :
     PlaybackActivityOwner.runIfOwner(playbackOwnerToken, Unit, action)
   }
 
-  private fun beginMediaRequest(): Boolean =
+  private fun beginMediaRequest(continuingRestart: Boolean = false): Boolean =
     PlaybackActivityOwner.beginRequest(playbackOwnerToken) {
       // The first request on a replacement Activity may attach to the same live load.
-      if (mediaRequestGeneration != 0L) {
+      if (!continuingRestart && mediaRequestGeneration != 0L) {
         framingRestore.deferredFor(PlaybackSession.state.value)?.interpolationDeferred = false
       }
       mediaRequestGeneration++
@@ -9539,14 +9547,8 @@ class PlayerActivity :
       return
     }
 
-    // Notification attaches return above. Only an accepted media launch can
-    // supersede a waiting launch, and its queue belongs to that launch alone.
     if (!acceptPreparedPlaybackLaunch(intent)) return
-    val prepared = acceptedPreparedPlaybackLaunch
-    acceptedPreparedPlaybackLaunch = null
     if (redirectUnselectedTorrentToPicker(intent, finishCurrent = false)) return
-    pendingMpvReentry?.cancel()
-    pendingMpvReentry = null
 
     // Compare with the Activity's item before installing the incoming queue.
     val previousUri = playlist.getOrNull(playlistIndex)?.toString() ?: extractUriFromIntent(this.intent)?.toString()
@@ -9560,37 +9562,18 @@ class PlayerActivity :
       sameUri || (mediaIdentifier.isNotBlank() && mediaIdentifier == incomingId)
     }
 
-    if (sameItem && activeEngineMode == PlaybackEngineMode.MPV && mpvInterpolationRestartJob?.isActive == true) {
-      val generation = mediaRequestGeneration
-      pendingMpvReentry = lifecycleScope.launch {
-        val current = MpvInterpolationRestartTransaction.awaitReentry({ mpvInterpolationRestartJob }) {
-          isCurrentMediaRequest(generation) && !isFinishing && !isDestroyed
-        }
-        if (!current) return@launch
-        // The service can navigate without creating an Activity media request.
-        val reuse = activeEngineMode == PlaybackEngineMode.MPV &&
-          MpvInterpolationRestartTransaction.canReuseAfterReentry(PlaybackSession.state.value, incomingId)
-        openMediaIntent(intent, incomingName, incomingId, reuse, prepared)
-      }
-    } else {
-      openMediaIntent(intent, incomingName, incomingId, sameItem, prepared)
-    }
-  }
-
-  private fun openMediaIntent(
-    intent: Intent,
-    incomingName: String,
-    incomingId: String,
-    sameItem: Boolean,
-    prepared: PreparedPlaybackLaunch?,
-  ) {
+    // Publish the queue synchronously, before any subsequent transport action.
+    // Only the renderer restart continues. No intent is replayed after it exits.
+    val continuingRestart = sameItem && activeEngineMode == PlaybackEngineMode.MPV &&
+      mpvInterpolationRestartJob?.isActive == true &&
+      activeMpvRestart?.admit(incomingId, mediaRequestGeneration, PlaybackSession.transportRevision) == true
     val previousItemWasReady = isReady
     val previousInterpolation = framingRestore.deferredFor(PlaybackSession.state.value)
 
     setIntent(intent)
     applyInitialVideoOrientation(intent)
     applyPlaybackBrightnessPolicy(isAudio = isCurrentMediaKnownAudio())
-    if (!beginMediaRequest()) return
+    if (!beginMediaRequest(continuingRestart)) return
     cancelPlaybackLoadRecovery()
     pendingSavedPlaylistSelection = null
     if (isCurrentMediaKnownAudio()) setOrientation()
@@ -9630,7 +9613,7 @@ class PlayerActivity :
       }
 
     val preparedPlaybackQueue =
-      playlistFromIntent.isEmpty() && restorePreparedPlaybackQueue(intent, prepared)
+      playlistFromIntent.isEmpty() && restorePreparedPlaybackQueue(intent, continuingRestart)
 
     if (preparedPlaybackQueue) {
       viewModel.refreshPlaylistItems()
@@ -9648,7 +9631,7 @@ class PlayerActivity :
       loadNetworkPlaylistMetadata(intent)
       if (playlist.isNotEmpty()) {
         playlistIndex = playlistIndex.coerceIn(0, playlist.lastIndex)
-        publishPlaylistToSession()
+        publishPlaylistToSession(continuingRestart)
         viewModel.refreshPlaylistItems()
       }
     } else {
@@ -9666,7 +9649,7 @@ class PlayerActivity :
       networkPlaylistTitles = emptyList()
       networkPlaylistHeaders = emptyList()
       networkPlaylistConnectionId = -1L
-      PlaybackSession.clearQueue()
+      PlaybackSession.replaceQueue(emptyList(), -1, preservePlayback = continuingRestart)
     }
 
     // If playlist is empty but playlist_id is provided, load from database
@@ -9700,9 +9683,9 @@ class PlayerActivity :
 
     // Load the new file — but skip reload if the same item is already playing
     getPlayableUri(intent)?.let { uri ->
-      if (previousItemWasReady && sameItem) {
+      if (continuingRestart || (previousItemWasReady && sameItem)) {
         Log.d(TAG, "onNewIntent: same item already playing, skipping reload")
-        if (previousInterpolation != null && activeEngineMode == PlaybackEngineMode.MPV) {
+        if (!continuingRestart && previousInterpolation != null && activeEngineMode == PlaybackEngineMode.MPV) {
           val generation = mediaRequestGeneration
           val outgoing = mpvInterpolationRestartJob
           lifecycleScope.launch {
@@ -12537,7 +12520,9 @@ class PlayerActivity :
     return saved.originalUri == uri || saved.stableId == getMediaIdentifierFromUri(this, "")
   }
 
-  private fun publishPlaylistToSession() {
+  private fun publishPlaylistToSession() = publishPlaylistToSession(preservePlayback = false)
+
+  private fun publishPlaylistToSession(preservePlayback: Boolean) {
     if (!ownsPlaybackSession()) return
     val existingQueueItems = PlaybackSession.queue.value.items
     val launchPosterUrl = intent.getStringExtra(MediaUtils.EXTRA_MEDIA_POSTER_URL)
@@ -12607,6 +12592,7 @@ class PlayerActivity :
       currentIndex = playlistIndex,
       isExplicitQueue = true,
       isM3u = isM3uPlaylist,
+      preservePlayback = preservePlayback,
     )
     PlaybackSession.setRepeatMode(viewModel.repeatMode.value)
     PlaybackSession.setShuffleEnabled(viewModel.shuffleEnabled.value)

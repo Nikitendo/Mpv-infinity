@@ -24,18 +24,18 @@ class MpvRestartThreadingContractTest {
     assertFalse(session.contains("assumeNativeLock"))
   }
 
-  @Test fun notificationAttachCannotDiscardAWaitingPreparedQueue() {
+  @Test fun preparedQueueIsPublishedWithoutSchedulingAnIntentReplay() {
     val handler = source("PlayerActivity").substringAfter("private fun handleNewIntent(")
       .substringBefore("private fun deferInitialMediaLoadIfNeeded(")
     val attach = handler.lastIndexOf("attachToCurrentPlaybackSessionIfRequested(intent)")
     val accept = handler.indexOf("if (!acceptPreparedPlaybackLaunch(intent)) return")
-    val cancel = handler.indexOf("pendingMpvReentry?.cancel()")
-    val wait = handler.indexOf("MpvInterpolationRestartTransaction.awaitReentry(")
-    assertTrue(attach >= 0 && accept > attach && cancel > accept && wait > cancel)
-    assertFalse(handler.contains("m3uPreflightGeneration"))
-    assertTrue(handler.indexOf("val prepared = acceptedPreparedPlaybackLaunch") in accept until wait)
-    assertTrue(handler.indexOf("canReuseAfterReentry(PlaybackSession.state.value, incomingId)") > wait)
-    assertTrue(handler.contains("restorePreparedPlaybackQueue(intent, prepared)"))
+    val picker = handler.indexOf("if (redirectUnselectedTorrentToPicker(intent, finishCurrent = false)) return")
+    val publish = handler.indexOf("restorePreparedPlaybackQueue(intent, continuingRestart)")
+    assertTrue(attach >= 0 && accept > attach && picker > accept && publish > picker)
+    val launch = handler.substring(accept, publish)
+    assertFalse(launch.contains("lifecycleScope.launch"))
+    assertFalse(launch.contains(".join()"))
+    assertFalse(handler.contains("pendingMpvReentry"))
   }
 
   @Test fun realRestartUsesWorkerButSurfaceAndDisplayBindingsStayOnMain() {

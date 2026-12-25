@@ -4,8 +4,6 @@
  */
 package app.infinity.mpvz.ui.player
 
-import kotlinx.coroutines.Job
-
 /** Exact live state, not the rounded database resume position or another queue item. */
 internal data class MpvInterpolationRestartState(
   val mediaId: String,
@@ -19,6 +17,29 @@ internal data class MpvInterpolationRestartState(
   val externalSubtitles: List<String>,
 )
 
+// A new queue for the playing item can be published while the renderer
+// restarts. Stop or navigation ends this permission, even on a round trip
+// to the same stable ID. Only Main admits new requests.
+internal class MpvRestartReentry(
+  private val mediaId: String,
+  private val initialRequest: Long,
+  private val transport: Long,
+) {
+  @Volatile private var latestRequest = initialRequest
+
+  fun admit(id: String, request: Long, currentTransport: Long): Boolean {
+    if (mediaId != id || request != latestRequest || transport != currentTransport) return false
+    latestRequest = request + 1
+    return true
+  }
+
+  fun owns(request: Long, currentTransport: Long): Boolean =
+    transport == currentTransport && request in initialRequest..latestRequest
+
+  fun acceptsQueue(queue: PlaybackQueueState): Boolean =
+    latestRequest != initialRequest && (!queue.hasItems || queue.currentItem?.stableId == mediaId)
+}
+
 /**
  * Scoped to the user-authorized MPV interpolation shortcuts. Native never uses this transaction.
  * Core reconfiguration and load must be one non-suspending owner-checked commit in the host;
@@ -31,19 +52,6 @@ internal object MpvInterpolationRestartTransaction {
     suspend fun reconfigureAndLoad(state: MpvInterpolationRestartState): Long?
     suspend fun awaitAndRestore(state: MpvInterpolationRestartState, generation: Long): Boolean
   }
-
-  // A same-item intent must not invalidate the job holding playback paused.
-  // Wait through cleanup and any coalesced restart before replacing the request.
-  suspend fun awaitReentry(restart: () -> Job?, stillCurrent: () -> Boolean): Boolean {
-    while (stillCurrent()) {
-      val job = restart()?.takeUnless { it.isCompleted } ?: return true
-      job.join()
-    }
-    return false
-  }
-
-  fun canReuseAfterReentry(session: PlaybackSessionState, requestedId: String): Boolean =
-    session.readyForCrop && session.currentItem?.stableId == requestedId
 
   suspend fun run(state: MpvInterpolationRestartState, host: Host, onApplied: () -> Unit = {}): Boolean {
     if (!state.positionSeconds.isFinite() || state.positionSeconds < 0.0 ||

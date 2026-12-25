@@ -259,6 +259,9 @@ object PlaybackSession : MPVLib.EventObserver {
 
   private val _state = MutableStateFlow(PlaybackSessionState())
   private val _queue = MutableStateFlow(PlaybackQueueState())
+  // Unlike renderer generations this changes only for transport commands.
+  private val transportSequence = AtomicLong()
+  internal val transportRevision: Long get() = transportSequence.get()
   private val streamSequence = AtomicLong()
   private val observedProperties = mutableSetOf<Pair<String, Int>>()
   private val seekAudioGuardHandler = Handler(Looper.getMainLooper())
@@ -663,6 +666,7 @@ object PlaybackSession : MPVLib.EventObserver {
 
   /** Stop playback while keeping the app-scoped core ready for a later screen attachment. */
   fun stop(clearQueue: Boolean = true) {
+    transportSequence.incrementAndGet()
     withCore(Unit) {
       val previousPhase = _state.value.phase
       if (previousPhase == PlaybackPhase.STOPPING) {
@@ -803,14 +807,16 @@ object PlaybackSession : MPVLib.EventObserver {
     currentIndex: Int,
     isExplicitQueue: Boolean = false,
     isM3u: Boolean = false,
+    preservePlayback: Boolean = false,
   ) {
     nativeLock.withLock {
-      if (items.isNotEmpty() && _state.value.phase == PlaybackPhase.STOPPING) {
+      if (!preservePlayback && items.isNotEmpty() && _state.value.phase == PlaybackPhase.STOPPING) {
         // A newly accepted launch supersedes the old Activity's pending clear-queue request.
         pendingStopClearQueue = false
       }
       _queue.value = PlaybackQueueReducer.replace(_queue.value, items, currentIndex, isExplicitQueue, isM3u)
-      updateState { it.copy(currentItem = _queue.value.currentItem) }
+      // The restarting core owns the live item, including its empty retirement gap.
+      if (!preservePlayback) updateState { it.copy(currentItem = _queue.value.currentItem) }
     }
   }
 
@@ -894,6 +900,7 @@ object PlaybackSession : MPVLib.EventObserver {
   fun selectQueueItem(index: Int): PlaybackItem? =
     nativeLock.withLock {
       val next = PlaybackQueueReducer.select(_queue.value, index) ?: return@withLock null
+      transportSequence.incrementAndGet()
       _queue.value = next
       updateState { it.copy(currentItem = next.currentItem) }
       next.currentItem
@@ -924,6 +931,7 @@ object PlaybackSession : MPVLib.EventObserver {
   fun selectNext(): PlaybackItem? =
     nativeLock.withLock {
       val next = PlaybackQueueReducer.next(_queue.value) ?: return@withLock null
+      transportSequence.incrementAndGet()
       _queue.value = next
       updateState { it.copy(currentItem = next.currentItem) }
       next.currentItem
@@ -932,6 +940,7 @@ object PlaybackSession : MPVLib.EventObserver {
   fun selectPrevious(): PlaybackItem? =
     nativeLock.withLock {
       val next = PlaybackQueueReducer.previous(_queue.value) ?: return@withLock null
+      transportSequence.incrementAndGet()
       _queue.value = next
       updateState { it.copy(currentItem = next.currentItem) }
       next.currentItem

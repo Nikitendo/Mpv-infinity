@@ -204,52 +204,54 @@ class MpvInterpolationRestartTransactionTest {
     assertEquals(0, reenter { request.interpolationDeferred = false; session })
   }
 
-  @Test fun reentryCannotInterruptFreezeOrReplaceTheRequestedPauseWithTheLoadingPause() = runBlocking {
+  @Test fun sameItemLaunchPublishesBothNeighborsBeforeRestartRestoresTheOriginalPause() = runBlocking {
     for (paused in listOf(false, true)) for (duringLoad in listOf(false, true)) {
-      val host = Host()
       val video = snapshot(paused)
-      var reopened = false
-      lateinit var restart: Job
-      lateinit var waiter: Job
+      val item = PlaybackItem(video.mediaId, "file:///episode.mkv")
+      val items = listOf(PlaybackItem("prev", "file:///prev"), item, PlaybackItem("next", "file:///next"))
+      var queue = PlaybackQueueState(items = listOf(item), currentIndex = 0)
+      val restart = MpvRestartReentry(video.mediaId, 5L, 3L)
+      val host = Host()
       val reopen: () -> Unit = {
-        waiter = launch(start = CoroutineStart.UNDISPATCHED) {
-          if (MpvInterpolationRestartTransaction.awaitReentry({ restart }) { true }) {
-            reopened = true
-            host.current = false
-          }
-        }
-        assertFalse(reopened)
+        assertTrue(restart.admit(item.stableId, 5L, 3L))
+        queue = PlaybackQueueReducer.replace(queue, items, 1, true, false)
+        assertEquals("prev", PlaybackQueueReducer.previous(queue)?.currentItem?.stableId)
+        assertEquals("next", PlaybackQueueReducer.next(queue)?.currentItem?.stableId)
+        host.current = restart.owns(6L, 3L) && restart.acceptsQueue(queue)
       }
       if (duringLoad) host.onLoad = reopen else host.onFreeze = reopen
-      restart = launch(start = CoroutineStart.LAZY) {
-        assertTrue(MpvInterpolationRestartTransaction.run(video, host))
-      }
-      restart.join()
-      waiter.join()
-      assertTrue(reopened)
+      assertTrue(MpvInterpolationRestartTransaction.run(video, host))
       assertEquals(paused, host.restoredState?.paused)
+      assertEquals(items, queue.items)
     }
   }
 
-  @Test fun reentryChecksTheLiveItemAfterServiceNavigation() = runBlocking {
-    val requested = PlaybackItem("episode", "file:///episode.mkv")
-    val ready = PlaybackSessionState(
-      generation = 7L, activeGeneration = 7L, phase = PlaybackPhase.READY, currentItem = requested,
-    )
-    val restart = Job()
-    var session = ready
-    var reuse: Boolean? = null
-    val waiter = launch(start = CoroutineStart.UNDISPATCHED) {
-      if (MpvInterpolationRestartTransaction.awaitReentry({ restart }) { true }) {
-        reuse = MpvInterpolationRestartTransaction.canReuseAfterReentry(session, requested.stableId)
+  @Test fun stopAndServiceNavigationRevokeTheRestartEvenAfterReturningToTheSameItem() = runBlocking {
+    for (commands in 1L..2L) {
+      val video = snapshot()
+      val restart = MpvRestartReentry(video.mediaId, 5L, 3L)
+      val host = Host().apply {
+        onFreeze = {
+          assertTrue(restart.admit(video.mediaId, 5L, 3L))
+          current = restart.owns(6L, 3L + commands)
+        }
       }
+      assertFalse(MpvInterpolationRestartTransaction.run(video, host))
+      assertEquals(listOf("freeze"), host.calls)
+      assertFalse(restart.admit(video.mediaId, 6L, 3L + commands))
     }
-    session = ready.copy(generation = 8L, activeGeneration = 8L, currentItem = PlaybackItem("other", "file:///other"))
-    restart.complete()
-    waiter.join()
-    assertEquals(false, reuse)
-    assertTrue(MpvInterpolationRestartTransaction.canReuseAfterReentry(ready, requested.stableId))
-    assertFalse(MpvInterpolationRestartTransaction.canReuseAfterReentry(ready.copy(activeGeneration = 0L), requested.stableId))
+  }
+
+  @Test fun onlyConsecutiveSameItemRequestsCanKeepTheRenderer() {
+    val restart = MpvRestartReentry("episode", 5L, 3L)
+    assertFalse(restart.admit("other", 5L, 3L))
+    assertFalse(restart.admit("episode", 6L, 3L))
+    assertFalse(restart.owns(6L, 3L))
+    assertTrue(restart.admit("episode", 5L, 3L))
+    assertTrue(restart.admit("episode", 6L, 3L))
+    assertTrue(restart.owns(7L, 3L))
+    assertFalse(restart.owns(8L, 3L))
+    assertFalse(restart.acceptsQueue(PlaybackQueueState(listOf(PlaybackItem("other", "file:///other")), 0)))
   }
 
   @Test fun reentryFollowsOnlyExplicitSuccessorsAndWaitsForReady() = runBlocking {
