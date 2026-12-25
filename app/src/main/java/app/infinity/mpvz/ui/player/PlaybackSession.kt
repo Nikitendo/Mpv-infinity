@@ -164,6 +164,26 @@ class PlaybackProperty<T> internal constructor(
  */
 @Suppress("TooManyFunctions")
 object PlaybackSession : MPVLib.EventObserver {
+  private var replacingRenderer: MpvPendingNavigation? = null
+
+  internal fun beginRendererReplacement(navigation: MpvPendingNavigation) = nativeLock.withLock {
+    replacingRenderer = navigation
+  }
+
+  internal fun commitRendererLoad(expectedTransport: Long, load: () -> Long): Long = nativeLock.withLock {
+    if (expectedTransport == transportRevision) load() else -1L
+  }
+
+  internal fun clearPendingNavigation() = nativeLock.withLock {
+    replacingRenderer?.clear()
+  }
+
+  internal fun endRendererReplacement(navigation: MpvPendingNavigation): Int? = nativeLock.withLock {
+    if (replacingRenderer !== navigation) return@withLock null
+    replacingRenderer = null
+    navigation.target(_queue.value)
+  }
+
   private const val TAG = "PlaybackSession"
   private val archiveDescriptorReleaser = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -820,6 +840,13 @@ object PlaybackSession : MPVLib.EventObserver {
     }
   }
 
+  private fun publishQueueEdit(next: PlaybackQueueState) {
+    _queue.value = next
+    // Metadata and reordering are not selections. In particular, keep the
+    // replacement renderer's empty slot empty until its load is committed.
+    updateState { it.withQueueMetadata(next.currentItem) }
+  }
+
   fun clearQueue() {
     replaceQueue(emptyList(), -1)
   }
@@ -848,8 +875,7 @@ object PlaybackSession : MPVLib.EventObserver {
         }
       if (!updated) return@withLock false
       val next = queue.copy(items = items)
-      _queue.value = next
-      updateState { it.copy(currentItem = next.currentItem) }
+      publishQueueEdit(next)
       true
     }
 
@@ -865,8 +891,7 @@ object PlaybackSession : MPVLib.EventObserver {
       val queue = _queue.value
       val next = PlaybackQueueReducer.replaceCurrentItemIfUnchanged(queue, expectedItem, replacement)
       if (next === queue) return@withLock false
-      _queue.value = next
-      updateState { it.copy(currentItem = next.currentItem) }
+      publishQueueEdit(next)
       true
     }
 
@@ -876,24 +901,21 @@ object PlaybackSession : MPVLib.EventObserver {
   ): Boolean =
     nativeLock.withLock {
       val next = PlaybackQueueReducer.move(_queue.value, from, to) ?: return@withLock false
-      _queue.value = next
-      updateState { it.copy(currentItem = next.currentItem) }
+      publishQueueEdit(next)
       true
     }
 
   fun insertQueueItemsNext(items: List<PlaybackItem>): Boolean =
     nativeLock.withLock {
       val next = PlaybackQueueReducer.insertNext(_queue.value, items) ?: return@withLock false
-      _queue.value = next
-      updateState { it.copy(currentItem = next.currentItem) }
+      publishQueueEdit(next)
       true
     }
 
   fun appendQueueItems(items: List<PlaybackItem>): Boolean =
     nativeLock.withLock {
       val next = PlaybackQueueReducer.append(_queue.value, items) ?: return@withLock false
-      _queue.value = next
-      updateState { it.copy(currentItem = next.currentItem) }
+      publishQueueEdit(next)
       true
     }
 
@@ -968,12 +990,12 @@ object PlaybackSession : MPVLib.EventObserver {
     }
 
   fun playQueueItem(index: Int): PlaybackItem? =
-    playSelected(_queue.value.items.getOrNull(index)) { selectQueueItem(index) }
+    playSelected(_queue.value.items.getOrNull(index)) { PlaybackQueueReducer.select(it, index) }
 
-  fun playNext(): PlaybackItem? = playSelected(PlaybackQueueReducer.peekNext(_queue.value)) { selectNext() }
+  fun playNext(): PlaybackItem? = playSelected(PlaybackQueueReducer.peekNext(_queue.value), PlaybackQueueReducer::next)
 
   fun playPrevious(): PlaybackItem? =
-    playSelected(PlaybackQueueReducer.peekPrevious(_queue.value)) { selectPrevious() }
+    playSelected(PlaybackQueueReducer.peekPrevious(_queue.value), PlaybackQueueReducer::previous)
 
   /**
    * Opens a ZIP entry before the session lock is taken. Opening a SAF descriptor can be slow on a
@@ -996,7 +1018,7 @@ object PlaybackSession : MPVLib.EventObserver {
 
   private fun playSelected(
     peeked: PlaybackItem?,
-    select: () -> PlaybackItem?,
+    select: (PlaybackQueueState) -> PlaybackQueueState?,
   ): PlaybackItem? {
     // Unresolved torrent episodes need the player screen's streaming engine; loading the raw
     // magnet/torrent source into mpv would fail and desync the queue. Re-checked under the lock
@@ -1005,8 +1027,14 @@ object PlaybackSession : MPVLib.EventObserver {
     val prepared = prepareArchiveEntry(peeked)
     return try {
       nativeLock.withLock {
-        val item = select()
-        if (item == null) {
+        replacingRenderer?.let {
+          it.stage(_queue.value, select)
+          prepared?.resolved?.registration?.let(::releaseNetworkStream)
+          return@withLock null
+        }
+        val next = select(_queue.value)
+        val item = next?.currentItem
+        if (item == null || !initialized || retiringCore || _state.value.phase == PlaybackPhase.STOPPING) {
           prepared?.resolved?.registration?.let(::releaseNetworkStream)
           return@withLock null
         }
@@ -1019,7 +1047,9 @@ object PlaybackSession : MPVLib.EventObserver {
         } else {
           prepared?.resolved?.registration?.let(::releaseNetworkStream)
         }
-        load(item)
+        if (load(item) < 0L) return@withLock null
+        transportSequence.incrementAndGet()
+        _queue.value = next
         item
       }
     } catch (error: Throwable) {
@@ -2991,3 +3021,6 @@ object PlaybackSession : MPVLib.EventObserver {
     _state.update(transform)
   }
 }
+
+internal fun PlaybackSessionState.withQueueMetadata(item: PlaybackItem?): PlaybackSessionState =
+  if (item != null && currentItem?.stableId == item.stableId) copy(currentItem = item) else this

@@ -27,8 +27,18 @@ internal class MpvRestartReentry(
 ) {
   @Volatile private var latestRequest = initialRequest
 
-  fun admit(id: String, request: Long, currentTransport: Long): Boolean {
+  @Volatile private var admittedUri: String? = null
+  @Volatile private var localAlias: String? = null
+  val reopened: Boolean get() = latestRequest != initialRequest
+
+  fun admit(
+    id: String, request: Long, currentTransport: Long,
+    uri: String? = null, selectedUri: String? = null,
+  ): Boolean {
+    if (selectedUri != null && selectedUri != uri) return false
     if (mediaId != id || request != latestRequest || transport != currentTransport) return false
+    localAlias = null
+    admittedUri = uri
     latestRequest = request + 1
     return true
   }
@@ -36,8 +46,41 @@ internal class MpvRestartReentry(
   fun owns(request: Long, currentTransport: Long): Boolean =
     transport == currentTransport && request in initialRequest..latestRequest
 
-  fun acceptsQueue(queue: PlaybackQueueState): Boolean =
-    latestRequest != initialRequest && (!queue.hasItems || queue.currentItem?.stableId == mediaId)
+  // Only paths already resolved by the current playlist loader, never a provider lookup on Main.
+  fun resolvedPath(path: String?) {
+    if (reopened && path != null && path.startsWith('/')) localAlias = PlaybackIdentity.forLocalPath(path)
+  }
+
+  fun acceptsQueue(queue: PlaybackQueueState): Boolean {
+    if (!reopened || !queue.hasItems) return reopened
+    val current = queue.currentItem ?: return false
+    // A provider URI may acquire a local-path stableId when building the queue.
+    return current.stableId == mediaId || current.stableId == localAlias ||
+      (current.originalUri == admittedUri && current.torrentFileIndex == null && current.networkSource == null)
+  }
+
+  fun needsRecovery(request: Long, revision: Long, session: PlaybackSessionState, expected: Long): Boolean =
+    reopened && request == latestRequest && revision == transport && session.generation == expected &&
+      session.phase in setOf(PlaybackPhase.ERROR, PlaybackPhase.IDLE, PlaybackPhase.LOADING, PlaybackPhase.UNINITIALIZED)
+}
+
+// Service commands during teardown select against a private cursor. The public
+// queue stays on the playing item until the Activity can actually load the target.
+internal class MpvPendingNavigation {
+  @Volatile private var pending: PlaybackQueueState? = null
+
+  fun clear() { pending = null }
+
+  fun stage(queue: PlaybackQueueState, select: (PlaybackQueueState) -> PlaybackQueueState?) {
+    val cursor = target(queue)?.let { PlaybackQueueReducer.select(queue, it) } ?: queue
+    select(cursor)?.let { pending = it }
+  }
+
+  fun target(queue: PlaybackQueueState): Int? {
+    val selected = pending ?: return null
+    val item = selected.currentItem ?: return null
+    return selected.currentIndex.takeIf { queue.items.getOrNull(it)?.stableId == item.stableId }
+  }
 }
 
 /**

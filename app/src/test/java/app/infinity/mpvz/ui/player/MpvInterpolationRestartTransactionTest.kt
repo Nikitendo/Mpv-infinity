@@ -242,6 +242,65 @@ class MpvInterpolationRestartTransactionTest {
     }
   }
 
+  @Test fun providerAndResolvedPathShareOnlyTheAdmittedSelection() {
+    val uri = "content://media/video/42"
+    val id = PlaybackIdentity.forUri(uri)
+    val restart = MpvRestartReentry(id, 5L, 3L)
+    assertFalse(restart.admit(id, 5L, 3L, uri, "content://media/video/43"))
+    assertFalse(restart.owns(6L, 3L))
+    assertTrue(restart.admit(id, 5L, 3L, uri, uri))
+    val item = PlaybackItem(PlaybackIdentity.forLocalPath("/storage/video.mp4"), uri)
+    assertTrue(restart.acceptsQueue(PlaybackQueueState(listOf(item), 0)))
+    assertTrue(restart.acceptsQueue(PlaybackQueueState(listOf(item.copy(stableId = id)), 0)))
+    val folder = PlaybackQueueState(listOf(item.copy(originalUri = "file:///storage/video.mp4")), 0)
+    assertFalse(restart.acceptsQueue(folder))
+    restart.resolvedPath("/storage/video.mp4")
+    assertTrue(restart.acceptsQueue(folder))
+    assertTrue(restart.admit(id, 6L, 3L, uri, uri))
+    assertFalse(restart.acceptsQueue(folder))
+  }
+
+  @Test fun metadataCannotFillTheRetiredSlotOrReplaceADifferentRendererItem() {
+    val item = PlaybackItem("a", "file:///a")
+    val cover = item.copy(artworkUri = "content://cover")
+    for (phase in listOf(PlaybackPhase.UNINITIALIZED, PlaybackPhase.INITIALIZING, PlaybackPhase.IDLE)) {
+      val gap = PlaybackSessionState(phase = phase)
+      assertSame(gap, gap.withQueueMetadata(cover))
+    }
+    val live = PlaybackSessionState(phase = PlaybackPhase.READY, currentItem = item)
+    assertSame(live, live.withQueueMetadata(cover.copy(stableId = "other")))
+    assertEquals(cover, live.withQueueMetadata(cover).currentItem)
+  }
+
+  @Test fun serviceNavigationWaitsWithoutPublishingASelectionAndRejectsReplacedTargets() {
+    val queue = PlaybackQueueState(listOf("a", "b", "c").map { PlaybackItem(it, "file:///$it") }, 0)
+    val navigation = MpvPendingNavigation()
+    navigation.stage(queue, PlaybackQueueReducer::next)
+    assertEquals(1, navigation.target(queue))
+    navigation.stage(queue, PlaybackQueueReducer::next)
+    assertEquals(2, navigation.target(queue))
+    navigation.stage(queue, PlaybackQueueReducer::previous)
+    assertEquals(1, navigation.target(queue))
+    assertNull(navigation.target(queue.copy(items = queue.items.take(1))))
+    navigation.stage(queue) { PlaybackQueueReducer.select(it, 2) }
+    assertEquals(2, navigation.target(queue))
+    assertEquals(0, queue.currentIndex)
+    navigation.clear()
+    assertNull(navigation.target(queue))
+  }
+
+  @Test fun failedReplacementCanRecoverOnlyTheStillOwnedReopen() {
+    val restart = MpvRestartReentry("a", 5L, 3L)
+    val failed = PlaybackSessionState(phase = PlaybackPhase.ERROR, generation = 8L)
+    assertFalse(restart.needsRecovery(5L, 3L, failed, 8L))
+    assertTrue(restart.admit("a", 5L, 3L))
+    assertTrue(restart.needsRecovery(6L, 3L, failed, 8L))
+    assertFalse(restart.needsRecovery(7L, 3L, failed, 8L))
+    assertFalse(restart.needsRecovery(6L, 4L, failed, 8L))
+    assertFalse(restart.needsRecovery(6L, 3L, failed, 9L))
+    assertFalse(restart.needsRecovery(6L, 3L, failed.copy(phase = PlaybackPhase.READY), 8L))
+  }
+
   @Test fun onlyConsecutiveSameItemRequestsCanKeepTheRenderer() {
     val restart = MpvRestartReentry("episode", 5L, 3L)
     assertFalse(restart.admit("other", 5L, 3L))

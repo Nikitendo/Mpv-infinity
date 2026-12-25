@@ -929,6 +929,12 @@ class PlayerActivity :
         )
         val request = mediaRequestGeneration
         val restart = MpvRestartReentry(snapshot.mediaId, request, transport)
+        val navigation = MpvPendingNavigation()
+        fun commitIfCurrent(check: () -> Boolean, load: () -> Long): Long =
+          PlaybackActivityOwner.runIfOwner(playbackOwnerToken, -1L) {
+            if (check()) PlaybackSession.commitRendererLoad(transport, load) else -1L
+          }
+
         val queueBefore = PlaybackSession.queue.value
         val queueIndexBefore = queueBefore.currentIndex
         val queueItemBefore = queueBefore.currentItem?.stableId
@@ -1003,6 +1009,7 @@ class PlayerActivity :
                   setVideoAmbientPresentationActive(false)
                   appliedEnabled = decoderPreferences.mpvFlowFrameInterpolation.get()
                   appliedFps = decoderPreferences.mpvFlowTargetFps.get()
+                  PlaybackSession.beginRendererReplacement(navigation)
                   player.forceMpvInterpolationOwner = true
                   player.releaseSurface()
                   isReady = false
@@ -1015,11 +1022,25 @@ class PlayerActivity :
                   if (stillCurrent()) player.initializeSession(filesDir.path, cacheDir.path)
                   else Result.failure(IllegalStateException("Playback owner changed before core initialization"))
                 }
-                if (init.isFailure) return null
+                if (init.isFailure) {
+                  // Initialization can fail after retirement. Retry once for an accepted open
+                  // or a waiting service selection, using the normal renderer fallback.
+                  fun canRetry() = ownsPlaybackSession() && !isFinishing && !isDestroyed &&
+                    activeEngineMode == PlaybackEngineMode.MPV &&
+                    restart.owns(mediaRequestGeneration, PlaybackSession.transportRevision) &&
+                    PlaybackSession.state.value.generation == PlaybackGenerationPolicy.next(snapshot.sessionGeneration)
+                  if (!canRetry() || (!restart.reopened && navigation.target(PlaybackSession.queue.value) == null)) return null
+                  if (mpvInterpolationNativeWork.execute { initializePlayerWithRendererFallback(::canRetry) } != null) return null
+                }
                 withContext(Dispatchers.Main.immediate) {
                   if (!stillCurrent()) return@withContext
                   // bindSessionCallbacksOnMain() is performed by the idempotent helper.
                   bindMpvSessionCallbacksOnMain()
+                  val target = PlaybackSession.endRendererReplacement(navigation)
+                  if (target != null && stillCurrent()) {
+                    syncPlaylistFromSession()
+                    loadPlaylistItemInternal(target, saveCurrentPlaybackState = false)
+                  }
                 }
                 if (!stillCurrent()) return null
                 val generation = PlaybackSession.loadWithBoundedProviderResolution(
@@ -1039,8 +1060,7 @@ class PlayerActivity :
                   },
                   commit = { nativeLoad ->
                     mpvInterpolationNativeWork.execute {
-                      if (!stillCurrent()) -1L
-                      else nativeLoad().also { token ->
+                      commitIfCurrent(::stillCurrent, nativeLoad).also { token ->
                         if (token >= 0L) {
                           loadGeneration = token
                           mpvInterpolationReloadGeneration = token
@@ -1215,6 +1235,7 @@ class PlayerActivity :
         } catch (error: Throwable) {
           Log.e(TAG, "Controlled MPV interpolation restart failed", error)
         } finally {
+          PlaybackSession.endRendererReplacement(navigation)
           if (mpvInterpolationReloadGeneration == loadGeneration) mpvInterpolationReloadGeneration = null
           // A failed seek/track confirmation must not leave an otherwise restored video paused.
           if (stillCurrent()) {
@@ -1243,6 +1264,29 @@ class PlayerActivity :
           !restart.owns(mediaRequestGeneration, PlaybackSession.transportRevision) ||
           activeEngineMode != PlaybackEngineMode.MPV || mediaIdentifier != snapshot.mediaId) return@launch
         if (!success || !stillCurrent()) {
+          // A same-item open skipped its normal load. If the replacement never
+          // became playable, give that open one bounded attempt without replaying the intent.
+          val expected = loadGeneration ?: PlaybackGenerationPolicy.next(snapshot.sessionGeneration)
+          fun canRecover() = ownsPlaybackSession() && !isFinishing && !isDestroyed &&
+            activeEngineMode == PlaybackEngineMode.MPV && PlaybackSession.isInitialized &&
+            restart.needsRecovery(mediaRequestGeneration, PlaybackSession.transportRevision,
+              PlaybackSession.state.value, expected)
+          if (canRecover()) {
+            try {
+              val recovered = PlaybackSession.loadWithBoundedProviderResolution(
+                item = item,
+                positionRestoreOverride = PlaybackPositionRestoreOverride(snapshot.positionSeconds, snapshot.paused),
+                commit = { load ->
+                  mpvInterpolationNativeWork.execute { commitIfCurrent(::canRecover, load) }
+                },
+              )
+              if (recovered >= 0L || !canRecover()) return@launch
+            } catch (cancelled: CancellationException) {
+              throw cancelled
+            } catch (error: Exception) {
+              Log.w(TAG, "Failed to recover reopened MPV item", error)
+            }
+          }
           Log.w(TAG, "Could not confirm MPV interpolation reload/state/options restoration")
           Toast.makeText(this@PlayerActivity, R.string.toast_interpolation_restart_failed, Toast.LENGTH_LONG).show()
           return@launch
@@ -9562,12 +9606,32 @@ class PlayerActivity :
       sameUri || (mediaIdentifier.isNotBlank() && mediaIdentifier == incomingId)
     }
 
+    // Load playlist from intent extras first (fast path)
+    val playlistFromIntent =
+      if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+        intent.getParcelableArrayListExtra("playlist", Uri::class.java) ?: emptyList()
+      } else {
+        @Suppress("DEPRECATION")
+        intent.getParcelableArrayListExtra("playlist") ?: emptyList()
+      }
+
+    val incomingIndex = intent.getIntExtra("playlist_index", -1).takeIf { it >= 0 }
+      ?: intent.getIntExtra("playlistIndex", 0)
+    val selectedUri = if (playlistFromIntent.isNotEmpty()) {
+      playlistFromIntent[incomingIndex.coerceIn(playlistFromIntent.indices)].toString()
+    } else {
+      acceptedPreparedPlaybackLaunch?.let { launch ->
+        launch.items.getOrNull(intent.getIntExtra("playlist_index", launch.currentIndex))?.originalUri
+      }
+    }
+    val replacing = sameItem && activeEngineMode == PlaybackEngineMode.MPV && activeMpvRestart != null
     // Publish the queue synchronously, before any subsequent transport action.
     // Only the renderer restart continues. No intent is replayed after it exits.
-    val continuingRestart = sameItem && activeEngineMode == PlaybackEngineMode.MPV &&
-      mpvInterpolationRestartJob?.isActive == true &&
-      activeMpvRestart?.admit(incomingId, mediaRequestGeneration, PlaybackSession.transportRevision) == true
-    val previousItemWasReady = isReady
+    val continuingRestart = replacing && mpvInterpolationRestartJob?.isActive == true &&
+      activeMpvRestart?.admit(incomingId, mediaRequestGeneration, PlaybackSession.transportRevision,
+        incomingUri, selectedUri) == true
+    if (continuingRestart) PlaybackSession.clearPendingNavigation()
+    val previousItemWasReady = isReady && !replacing
     val previousInterpolation = framingRestore.deferredFor(PlaybackSession.state.value)
 
     setIntent(intent)
@@ -9603,15 +9667,6 @@ class PlayerActivity :
       intent.hasExtra("playlist_id") ||
         intent.hasExtra("playlist")
 
-    // Load playlist from intent extras first (fast path)
-    val playlistFromIntent =
-      if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-        intent.getParcelableArrayListExtra("playlist", Uri::class.java) ?: emptyList()
-      } else {
-        @Suppress("DEPRECATION")
-        intent.getParcelableArrayListExtra("playlist") ?: emptyList()
-      }
-
     val preparedPlaybackQueue =
       playlistFromIntent.isEmpty() && restorePreparedPlaybackQueue(intent, continuingRestart)
 
@@ -9620,8 +9675,7 @@ class PlayerActivity :
     } else if (hasPlaylistExtras || playlistFromIntent.isNotEmpty()) {
       val newPlaylistId = intent.getIntExtra("playlist_id", -1).takeIf { it != -1 }
       playlistId = newPlaylistId
-      playlistIndex = intent.getIntExtra("playlist_index", -1).takeIf { it >= 0 }
-        ?: intent.getIntExtra("playlistIndex", 0)
+      playlistIndex = incomingIndex
       playlistWindowOffset = 0
       playlistTotalCount = playlistFromIntent.size.takeIf { it > 0 } ?: -1
       playlist = playlistFromIntent
@@ -9631,8 +9685,10 @@ class PlayerActivity :
       loadNetworkPlaylistMetadata(intent)
       if (playlist.isNotEmpty()) {
         playlistIndex = playlistIndex.coerceIn(0, playlist.lastIndex)
-        publishPlaylistToSession(continuingRestart)
+        publishPlaylistToSession()
         viewModel.refreshPlaylistItems()
+      } else if (continuingRestart) {
+        PlaybackSession.replaceQueue(emptyList(), -1, preservePlayback = true)
       }
     } else {
       // A genuine standalone media intent replaces the old queue. Notification actions returned
@@ -9653,13 +9709,15 @@ class PlayerActivity :
     }
 
     // If playlist is empty but playlist_id is provided, load from database
-    if (playlist.isEmpty() && playlistId != null) {
+    val pid = playlistId
+    if (playlist.isEmpty() && pid != null) {
+      val request = mediaRequestGeneration
       lifecycleScope.launch(Dispatchers.IO) {
-        val pid = playlistId ?: return@launch
         try {
           loadPlaylistById(
             pid = pid,
             sourceIntent = intent,
+            expectedGeneration = request,
             logPrefix = "onNewIntent: Loaded",
           )
         } catch (e: Exception) {
@@ -12520,10 +12578,10 @@ class PlayerActivity :
     return saved.originalUri == uri || saved.stableId == getMediaIdentifierFromUri(this, "")
   }
 
-  private fun publishPlaylistToSession() = publishPlaylistToSession(preservePlayback = false)
-
-  private fun publishPlaylistToSession(preservePlayback: Boolean) {
+  private fun publishPlaylistToSession() {
     if (!ownsPlaybackSession()) return
+    // Database and folder results can arrive on either side of core initialization.
+    val preservePlayback = activeMpvRestart?.owns(mediaRequestGeneration, PlaybackSession.transportRevision) == true
     val existingQueueItems = PlaybackSession.queue.value.items
     val launchPosterUrl = intent.getStringExtra(MediaUtils.EXTRA_MEDIA_POSTER_URL)
     val launchMimeType = intent.type ?: "audio/*".takeIf { isKnownAudioLaunch(intent) }
@@ -12778,6 +12836,7 @@ class PlayerActivity :
 
       withContext(Dispatchers.Main) {
         if (!isCurrentMediaRequest(expectedGeneration)) return@withContext
+        activeMpvRestart?.resolvedPath(resolvedPath)
         playlistEntity = buildAllVideosPlaylistEntity(updatedAt = updatedAt)
         playlistItems = syntheticItems
         isM3uPlaylist = false
@@ -12832,6 +12891,7 @@ class PlayerActivity :
 
     withContext(Dispatchers.Main) {
       if (!isCurrentMediaRequest(expectedGeneration)) return@withContext
+      activeMpvRestart?.resolvedPath(requestedPath)
       playlistEntity = loadedPlaylist
       playlistItems = loadedItems
       isM3uPlaylist = loadedPlaylist?.isM3uPlaylist == true
@@ -12893,6 +12953,7 @@ class PlayerActivity :
         playlistEntity = null
         playlistItems = emptyList()
         isM3uPlaylist = false
+        activeMpvRestart?.resolvedPath(currentFilePath)
         playlist = siblingFiles.map { it.toUri() }
         // The temporary one-item queue already synced index-aligned metadata for the launched
         // file; clearing it stops its title/artwork from leaking onto the folder's first entry.
