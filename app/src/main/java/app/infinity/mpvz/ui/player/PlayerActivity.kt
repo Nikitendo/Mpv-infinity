@@ -740,7 +740,7 @@ class PlayerActivity :
     val session = PlaybackSession.state.value
     if (!ownsPlaybackSession() || isFinishing || isDestroyed || !session.readyForCrop ||
       framingRestore.deferredFor(session) == null ||
-      framingRestore.mustWaitForFraming(session, failedFramingRead, viewModel.dynamicCropApplies())
+      framingRestore.mustWaitForFraming(session, viewModel.dynamicCropApplies())
     ) return
     requestMpvInterpolationRestart()
   }
@@ -879,24 +879,26 @@ class PlayerActivity :
           activeEngineMode != PlaybackEngineMode.MPV) return@launch
         val session = PlaybackSession.state.value
         val item = session.currentItem ?: return@launch
-        // Consume only after debounce so a new owner can still pick up the request.
+        // Validate after debounce. Ownership can still change while the native worker freezes playback.
         if (expectedLoad != null && shortcut == interpolationControlRequestGeneration &&
           framingRestore.deferredFor(session) !== expectedLoad
         ) return@launch
-        expectedLoad?.interpolationDeferred = false
+        val framingRequest = framingRestore.stateFor(session)?.request
         expectedLoad = null
         if (MpvConfigOverridePolicy.ownsAny(MpvConfigControlledFeatures.FRAME_INTERPOLATION)) {
+          framingRequest?.interpolationDeferred = false
           Log.i(TAG, "Interpolation preference saved; MPV configuration owns the effective setting")
           return@launch
         }
         if (player.interpolationConfigurationApplied(enabled, targetFps)) {
+          framingRequest?.interpolationDeferred = false
           Log.i(TAG, "MPV interpolation options already configured; synthesis not inferred from options")
           return@launch
         }
         // Completion re-enters this path and reads the latest preference pair.
-        val pending = framingRestore.pendingFor(session)
-        if (framingRestore.mustWaitForFraming(session, failedFramingRead, viewModel.dynamicCropApplies())) {
-          pending?.interpolationDeferred = true
+        val pending = framingRestore.stateFor(session)?.takeIf { it.pending }
+        if (framingRestore.mustWaitForFraming(session, viewModel.dynamicCropApplies())) {
+          pending?.request?.interpolationDeferred = true
           retryFailedFramingRead()
           Toast.makeText(this@PlayerActivity, R.string.ui_loading_video_info, Toast.LENGTH_SHORT).show()
           return@launch
@@ -968,6 +970,7 @@ class PlayerActivity :
         if (InterpolationRuntimeApplyPolicy.decision(false, playbackActive = true,
             restartAuthorized = true, isMpv = true) !=
           InterpolationRuntimeApplyPolicy.Decision.RESTART_PRESERVING_STATE) return@launch
+        framingRequest?.interpolationDeferred = true
         var success = false
         try {
           success = MpvInterpolationRestartTransaction.run(snapshot,
@@ -1022,7 +1025,9 @@ class PlayerActivity :
                   positionRestoreOverride = PlaybackPositionRestoreOverride(state.positionSeconds, paused = true),
                   onGenerationReserved = { token ->
                     PlaybackStateSaveCoordinator.carryManualCropZoom(state.sessionGeneration, token, item.stableId)
-                    if (pending != null) framingRestore.carryFailedRead(pending, token, item.stableId)
+                    if (pending != null) {
+                      framingRestore.carryPendingRead(pending, token, item.stableId, savedTransform.visibleZoom)
+                    }
                     loadGeneration = token
                     mpvInterpolationReloadGeneration = token
                     mpvAspectLoadRequestGeneration[token] = request
@@ -1189,7 +1194,7 @@ class PlayerActivity :
                 }
                 return optionsApplied && pauseRestored
               }
-            })
+            }, onApplied = { framingRequest?.interpolationDeferred = false })
         } catch (cancelled: CancellationException) {
           throw cancelled
         } catch (error: Throwable) {
@@ -5027,6 +5032,7 @@ class PlayerActivity :
     if (activeEngineMode != PlaybackEngineMode.MPV || !ownsPlaybackSession()) return
     val current = PlaybackSession.state.value
     if (!current.hasActiveItem(generation, mediaId)) return
+    framingRestore.replayZoom(current, viewModel::restoreVideoZoom)
     val framing = framingRestore.stateFor(current) ?: return
     framing.aspect?.let { (name, ratio) ->
       viewModel.restoreVideoAspect(name, ratio, showUpdate = false)
@@ -9098,6 +9104,10 @@ class PlayerActivity :
   private fun finishFramingRestore(request: MpvFramingRestore.Request?, state: PlaybackStateEntity?) {
     if (request == null || activeEngineMode != PlaybackEngineMode.MPV) return
     val loadGeneration = request.generation
+    val session = PlaybackSession.state.value
+    if (ownsPlaybackSession() && framingRestore.pendingFor(session) === request) {
+      framingRestore.replayZoom(session, viewModel::restoreVideoZoom)
+    }
     framingRestore.finish(request, PlaybackSession.state.value, ownsPlaybackSession(),
       restoreZoom = { viewModel.restoreVideoZoom(state?.videoZoom ?: playerPreferences.defaultVideoZoom.get()) },
       restoreAspect = {

@@ -92,6 +92,24 @@ class MpvInterpolationRestartTransactionTest {
     assertFalse(MpvInterpolationRestartTransaction.run(snapshot(), host))
     assertTrue(host.calls.isEmpty())
   }
+  @Test fun ownershipLossDuringFreezeLeavesTheShortcutForTheSameLiveLoad() = runBlocking {
+    val video = snapshot()
+    val session = PlaybackSessionState(
+      generation = video.sessionGeneration, activeGeneration = video.sessionGeneration,
+      phase = PlaybackPhase.READY, currentItem = PlaybackItem(video.mediaId, "file:///episode.mkv"),
+    )
+    val restore = MpvFramingRestore()
+    val request = checkNotNull(restore.begin(session, video.sessionGeneration, video.mediaId, null))
+    request.interpolationDeferred = true
+    val outgoing = Host().apply { onFreeze = { current = false } }
+    val applied = { request.interpolationDeferred = false }
+    assertFalse(MpvInterpolationRestartTransaction.run(video, outgoing, applied))
+    val successor = session.copy(phase = PlaybackPhase.BACKGROUND)
+    assertSame(request, restore.deferredFor(successor))
+    assertTrue(MpvInterpolationRestartTransaction.run(video, Host(), applied))
+    assertNull(restore.deferredFor(successor))
+  }
+
   @Test fun mediaChangedWhileFreezingCannotReconfigureWrongItem() = runBlocking {
     val host = Host().apply { onFreeze = { current = false } }
     assertFalse(MpvInterpolationRestartTransaction.run(snapshot(), host))

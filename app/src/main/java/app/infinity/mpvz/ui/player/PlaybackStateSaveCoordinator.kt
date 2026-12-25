@@ -29,15 +29,16 @@ internal class MpvFramingRestore {
     val started: Boolean = false,
     val zoomKnown: Boolean = false,
     val aspect: Pair<String, Float>? = null,
+    // Keep an edit across a core replacement. Until replay, the new renderer's
+    // zoom is not authoritative, even if the previous renderer knew the value.
+    val zoomForRestart: Float? = null,
   ) {
     val complete get() = zoomKnown && aspect != null
     val pending get() = started && !complete
   }
 
   private val stateRef = AtomicReference<State?>()
-  private var current: State?
-    get() = stateRef.get()
-    set(value) = stateRef.set(value)
+  private val current: State? get() = stateRef.get()
 
   fun stateFor(session: PlaybackSessionState): State? =
     current?.takeIf { session.hasActiveItem(it.request.generation, it.request.mediaId) }
@@ -51,7 +52,7 @@ internal class MpvFramingRestore {
   // Publish both fields together, so a later edit cannot hide the other field.
   fun restoredAfterRestart(session: PlaybackSessionState, generation: Long, id: String, aspect: Pair<String, Float>) {
     if (!session.hasActiveItem(generation, id)) return
-    current = State(Request(generation, id, null), started = true, zoomKnown = true, aspect = aspect)
+    edit(session) { State(Request(generation, id, null), started = true, zoomKnown = true, aspect = aspect) }
   }
 
   fun pendingFor(session: PlaybackSessionState): Request? =
@@ -60,19 +61,36 @@ internal class MpvFramingRestore {
   fun deferredFor(session: PlaybackSessionState): Request? =
     stateFor(session)?.request?.takeIf { it.interpolationDeferred }
 
-  // Only a failed lookup with crop off can use live renderer geometry.
-  // A slow read or a parked crop transform still needs the original settings.
-  fun mustWaitForFraming(session: PlaybackSessionState, failed: Request?, cropActive: Boolean): Boolean {
-    val pending = pendingFor(session) ?: return false
-    return cropActive || pending !== failed
+  // With crop off the renderer has usable geometry even if Room never responds.
+  fun mustWaitForFraming(session: PlaybackSessionState, cropActive: Boolean): Boolean =
+    cropActive && pendingFor(session) != null
+
+  // Only the explicit same-item restart may transfer an unfinished lookup.
+  // A normal reopen of the same URI must start with its own settings.
+  fun carryPendingRead(source: State, generation: Long, mediaId: String, liveZoom: Float) {
+    val request = source.request
+    if (!source.pending || generation <= request.generation || mediaId != request.mediaId) return
+    while (true) {
+      val state = current ?: return
+      val earlyEdit = state.request.generation == generation && state.request.mediaId == mediaId && !state.started
+      if (state.request !== request && !earlyEdit) return
+      val previous = if (earlyEdit) source else state
+      val next = State(
+        Request(generation, mediaId, request.legacyId), started = true,
+        zoomKnown = earlyEdit && state.zoomKnown,
+        aspect = state.aspect ?: previous.aspect,
+        zoomForRestart = state.zoomForRestart ?: previous.zoomForRestart ?: liveZoom.takeIf { source.zoomKnown },
+      )
+      if (stateRef.compareAndSet(state, next)) return
+    }
   }
 
-  // The load worker reserves the replacement generation before FILE_LOADED.
-  // Keep unknown fields protected from saves until the new owner retries the read.
-  fun carryFailedRead(failed: Request, generation: Long, mediaId: String) {
-    val state = current ?: return
-    if (state.request !== failed || !state.pending || generation <= failed.generation || mediaId != failed.mediaId) return
-    stateRef.compareAndSet(state, state.copy(request = Request(generation, mediaId, failed.legacyId)))
+  fun replayZoom(session: PlaybackSessionState, apply: (Float) -> Unit) {
+    val state = stateFor(session) ?: return
+    if (state.zoomKnown) return
+    val zoom = state.zoomForRestart ?: return
+    apply(zoom)
+    stateRef.compareAndSet(state, state.copy(zoomKnown = true))
   }
 
   fun restoreAfterCropDisabled(
@@ -84,36 +102,44 @@ internal class MpvFramingRestore {
   ) {
     restoreZoom()
     restoreAspect(manualAspect)
-    if (manualAspect == null || pendingSession == null || pendingFor(pendingSession) == null) return
-    aspectEdited(pendingSession, manualAspect)
+    if (pendingSession == null) return
+    val pending = pendingFor(pendingSession) ?: return
+    if (manualAspect != null) {
+      aspectEdited(pendingSession, manualAspect)
+    } else if (!pending.interpolationDeferred) {
+      return
+    }
+    // Disabling crop can release interpolation even with no parked aspect.
     onFramingChanged()
   }
 
   fun begin(session: PlaybackSessionState, generation: Long, id: String, legacyId: String?): Request? {
     if (!session.hasActiveItem(generation, id)) return null
-    val previous = stateFor(session)
-    if (previous?.started != true) {
-      current = State(Request(generation, id, legacyId), started = true,
-        zoomKnown = previous?.zoomKnown == true, aspect = previous?.aspect)
+    edit(session) { previous ->
+      if (previous.started) previous else previous.copy(request = Request(generation, id, legacyId), started = true)
     }
     return pendingFor(session)
   }
 
   // A gesture can arrive before FILE_LOADED is dispatched to the screen.
-  private fun forEdit(session: PlaybackSessionState): State? {
-    val id = session.currentItem?.stableId ?: return null
-    if (!session.hasActiveItem(session.generation, id)) return null
-    return stateFor(session) ?: State(Request(session.generation, id, null))
+  private inline fun edit(session: PlaybackSessionState, change: (State) -> State) {
+    val id = session.currentItem?.stableId ?: return
+    if (!session.hasActiveItem(session.generation, id)) return
+    while (true) {
+      val previous = current
+      if (previous != null && previous.request.generation > session.generation) return
+      val state = previous?.takeIf { it.request.generation == session.generation && it.request.mediaId == id }
+        ?: State(Request(session.generation, id, null))
+      if (stateRef.compareAndSet(previous, change(state))) return
+    }
   }
 
-  fun zoomEdited(session: PlaybackSessionState) {
-    val state = forEdit(session) ?: return
-    if (!state.zoomKnown) current = state.copy(zoomKnown = true)
+  fun zoomEdited(session: PlaybackSessionState, zoom: Float? = null) {
+    edit(session) { it.copy(zoomKnown = true, zoomForRestart = zoom) }
   }
 
   fun aspectEdited(session: PlaybackSessionState, aspect: Pair<String, Float>) {
-    val state = forEdit(session) ?: return
-    current = state.copy(aspect = aspect)
+    edit(session) { it.copy(aspect = aspect) }
   }
 
   fun finish(
@@ -128,7 +154,7 @@ internal class MpvFramingRestore {
     if (!state.pending || state.request !== request) return
     if (!state.zoomKnown) restoreZoom()
     val aspect = state.aspect ?: restoreAspect()
-    if (current === state) current = state.copy(zoomKnown = true, aspect = aspect)
+    stateRef.compareAndSet(state, state.copy(zoomKnown = true, aspect = aspect))
   }
 }
 

@@ -30,12 +30,14 @@ internal object MpvInterpolationRestartTransaction {
     suspend fun awaitAndRestore(state: MpvInterpolationRestartState, generation: Long): Boolean
   }
 
-  suspend fun run(state: MpvInterpolationRestartState, host: Host): Boolean {
+  suspend fun run(state: MpvInterpolationRestartState, host: Host, onApplied: () -> Unit = {}): Boolean {
     if (!state.positionSeconds.isFinite() || state.positionSeconds < 0.0 ||
       state.mediaId.isBlank() || state.sessionGeneration <= 0L || !host.isCurrent(state)) return false
     if (!host.freeze(state) || !host.isCurrent(state)) return false
     val generation = host.reconfigureAndLoad(state) ?: return false
     if (!host.isCurrent(state)) return false
-    return host.awaitAndRestore(state, generation) && host.isCurrent(state)
+    if (!host.awaitAndRestore(state, generation) || !host.isCurrent(state)) return false
+    onApplied()
+    return true
   }
 }

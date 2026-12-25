@@ -2267,10 +2267,10 @@ class PlayerViewModel(
   @Volatile internal var panRevision = 0L
     private set
 
-  private fun noteZoomEdit() {
+  private fun noteZoomEdit(zoom: Float? = null) {
     zoomRevision++
     if (!isNativeEngineActive()) {
-      PlaybackStateSaveCoordinator.framingRestore.zoomEdited(PlaybackSession.state.value)
+      PlaybackStateSaveCoordinator.framingRestore.zoomEdited(PlaybackSession.state.value, zoom)
       hostOrNull?.onMpvFramingChanged()
     }
   }
@@ -7463,7 +7463,7 @@ class PlayerViewModel(
 
   fun setVideoZoom(zoom: Float) {
     if (!canEditCropZoom()) return
-    noteZoomEdit()
+    noteZoomEdit(zoom.coerceIn(VideoZoomPanMath.MIN_ZOOM, VideoZoomPanMath.MAX_ZOOM))
     applyVideoZoom(zoom)
     if (dynamicCropApplies()) rememberCropZoom(_videoZoom.value, _videoZoom.value)
   }
@@ -7533,7 +7533,7 @@ class PlayerViewModel(
   ) {
     if (!canEditCropZoom()) return
     val clampedZoom = zoom.coerceIn(VideoZoomPanMath.MIN_ZOOM, VideoZoomPanMath.MAX_ZOOM)
-    noteZoomEdit()
+    noteZoomEdit(clampedZoom)
     panRevision++
     if (dynamicCropApplies()) rememberCropZoom(clampedZoom, clampedZoom)
     val attachedHost = hostOrNull
